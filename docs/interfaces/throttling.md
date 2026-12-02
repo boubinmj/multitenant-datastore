@@ -25,5 +25,17 @@ make edge-tenant-usage TENANT=tenant-a CMD=remove # on tenant delete
 **Control plane (CP-04):** on tenant create, quota change and delete, call
 `edge_api.tenant_usage.ensure(tenant_id)` / `remove(tenant_id)` (or run the make target).
 
-Known limit: the authorizer runs before throttling, so a flooding tenant still invokes the
-authorizer Lambda; enabling authorizer result caching would reduce that.
+Authorizer results are cached 30 s per token, so a flooding tenant does not invoke the
+authorizer Lambda on every request and cannot exhaust Lambda concurrency for other tenants.
+Trade-off: a suspended tenant is blocked within ~60 s (30 s cache + 30 s status cache).
+
+## Load test
+
+```bash
+NOISY_TOKEN=... QUIET_TOKEN=... python edge/scripts/loadtest.py --api <ApiUrl>
+```
+
+Defaults to 5 workers. The account currently has a Lambda concurrency limit of **10**,
+shared by every Lambda in the account (authorizer, Tenant API, cluster). Above that, the
+authorizer is throttled and *all* tenants get `503 SERVICE_UNAVAILABLE`, so a quota
+increase (Service Quotas -> Lambda -> Concurrent executions) is needed for real load.

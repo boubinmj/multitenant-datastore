@@ -16,6 +16,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 BODY = json.dumps({"sql": "select 1"}).encode()
+SAMPLES = {}
 
 
 def call(url, token):
@@ -29,6 +30,7 @@ def call(url, token):
         with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.status
     except urllib.error.HTTPError as err:
+        SAMPLES.setdefault(err.code, err.read()[:300].decode(errors="replace"))
         return err.code
     except OSError as err:
         return f"network_error: {err}"
@@ -62,7 +64,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--api", required=True)
     p.add_argument("--seconds", type=int, default=20)
-    p.add_argument("--workers", type=int, default=20)
+    p.add_argument("--workers", type=int, default=5, help="keep below the account Lambda concurrency limit")
     p.add_argument("--quiet-rps", type=float, default=2)
     a = p.parse_args()
     url = a.api.rstrip("/") + "/v1/query"
@@ -77,6 +79,8 @@ def main():
 
     print(f"noisy tenant: {dict(noisy_counts)}")
     print(f"quiet tenant: {dict(quiet_counts)}")
+    for code, body in SAMPLES.items():
+        print(f"sample {code}: {body}")
     ok = noisy_counts.get(429, 0) > 0 and set(quiet_counts) == {200}
     print("PASS: noisy tenant throttled, quiet tenant unaffected" if ok else "FAIL")
     sys.exit(0 if ok else 1)

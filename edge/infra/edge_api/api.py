@@ -33,6 +33,7 @@ GATEWAY_ERRORS = [
     (apigw.ResponseType.UNSUPPORTED_MEDIA_TYPE, "415", "UNSUPPORTED_MEDIA_TYPE", "Use Content-Type: application/json"),
     (apigw.ResponseType.THROTTLED, "429", "THROTTLED", "Too many requests"),
     (apigw.ResponseType.QUOTA_EXCEEDED, "429", "QUOTA_EXCEEDED", "Request quota exceeded"),
+    (apigw.ResponseType.AUTHORIZER_CONFIGURATION_ERROR, "503", "SERVICE_UNAVAILABLE", "Authorization service busy, retry with backoff"),
     (apigw.ResponseType.INVALID_API_KEY, "403", "TENANT_NOT_PROVISIONED", "Tenant has no usage plan yet (ID-07)"),
     (apigw.ResponseType.DEFAULT_4_XX, None, "BAD_REQUEST", "Bad request"),
     (apigw.ResponseType.DEFAULT_5_XX, None, "INTERNAL", "Internal error"),
@@ -86,14 +87,15 @@ class EdgeApi(Construct):
             ),
         )
 
-        # ID-03 authorizer. Result caching is OFF here: the Lambda itself caches
-        # tenant status for 30 s, so a suspended tenant is blocked within 30 s.
+        # ID-03 authorizer. Results are cached 30 s per token so a flooding tenant
+        # doesn't exhaust Lambda concurrency for everyone (ID-07 load test).
+        # With the Lambda's 30 s status cache, suspension takes effect in <= 60 s.
         self.authorizer = apigw.TokenAuthorizer(
             self,
             "TokenAuthorizer",
             handler=authorizer_function,
             authorizer_name="mtds-jwt-authorizer",
-            results_cache_ttl=Duration.seconds(0),
+            results_cache_ttl=Duration.seconds(30),
         )
         auth = dict(
             authorizer=self.authorizer,
