@@ -46,3 +46,4 @@ class EdgeStack(Stack):
             value=self.authorizer.function.function_name,
         )
         CfnOutput(self, "ApiUrl", value=self.edge_api.api.url)
+        CfnOutput(self, "ApiId", value=self.edge_api.api.rest_api_id)

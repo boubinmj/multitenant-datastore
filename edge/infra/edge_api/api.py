@@ -33,6 +33,7 @@ GATEWAY_ERRORS = [
     (apigw.ResponseType.UNSUPPORTED_MEDIA_TYPE, "415", "UNSUPPORTED_MEDIA_TYPE", "Use Content-Type: application/json"),
     (apigw.ResponseType.THROTTLED, "429", "THROTTLED", "Too many requests"),
     (apigw.ResponseType.QUOTA_EXCEEDED, "429", "QUOTA_EXCEEDED", "Request quota exceeded"),
+    (apigw.ResponseType.INVALID_API_KEY, "403", "TENANT_NOT_PROVISIONED", "Tenant has no usage plan yet (ID-07)"),
     (apigw.ResponseType.DEFAULT_4_XX, None, "BAD_REQUEST", "Bad request"),
     (apigw.ResponseType.DEFAULT_5_XX, None, "INTERNAL", "Internal error"),
 ]
@@ -77,7 +78,12 @@ class EdgeApi(Construct):
             description="Multi-tenant datastore edge API (ID-04)",
             endpoint_types=[apigw.EndpointType.REGIONAL],
             cloud_watch_role=False,
-            deploy_options=apigw.StageOptions(stage_name=STAGE_NAME),
+            api_key_source_type=apigw.ApiKeySourceType.AUTHORIZER,
+            deploy_options=apigw.StageOptions(
+                stage_name=STAGE_NAME,
+                throttling_rate_limit=200,
+                throttling_burst_limit=400,
+            ),
         )
 
         # ID-03 authorizer. Result caching is OFF here: the Lambda itself caches
@@ -149,6 +155,7 @@ class EdgeApi(Construct):
                 "POST",
                 data_integration,
                 request_validator=validator,
+                api_key_required=True,
                 request_models={"application/json": model},
                 method_responses=[apigw.MethodResponse(status_code="200")],
                 **auth,

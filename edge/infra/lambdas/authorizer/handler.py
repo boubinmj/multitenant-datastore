@@ -86,6 +86,15 @@ def decide(claims: dict, status_of) -> tuple:
 
 DATA_ROUTES = ("POST/v1/query", "POST/v1/exec", "POST/v1/batch")
 
+# ID-07: each tenant has an API Gateway usage plan + API key. With API key
+# source = AUTHORIZER, the key comes from here, never from the client, so the
+# value is an identifier, not a secret. Must match edge_api/tenant_usage.py.
+USAGE_KEY_PREFIX = "mtds-usage-key-for-tenant-"
+
+
+def usage_key_for(tenant_id: str) -> str:
+    return USAGE_KEY_PREFIX + tenant_id
+
 
 def build_policy(principal_id: str, effect: str, method_arn: str, context: dict, role: str = None) -> dict:
     # arn:aws:execute-api:region:acct:apiId/stage/METHOD/path -> .../apiId/stage
@@ -107,6 +116,9 @@ def build_policy(principal_id: str, effect: str, method_arn: str, context: dict,
     }
     if context:
         policy["context"] = context
+    if effect == "Allow" and role == "tenant_user" and (context or {}).get("tenant_id"):
+        # ID-07: throttle/meter this request against the tenant's usage plan
+        policy["usageIdentifierKey"] = usage_key_for(context["tenant_id"])
     return policy
 
 
