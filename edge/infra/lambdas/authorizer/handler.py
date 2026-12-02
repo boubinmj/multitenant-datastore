@@ -84,21 +84,26 @@ def decide(claims: dict, status_of) -> tuple:
     return True, {"tenant_id": tenant_id, "role": TENANT_USER, "sub": sub}
 
 
-def build_policy(principal_id: str, effect: str, method_arn: str, context: dict) -> dict:
-    # arn:aws:execute-api:region:acct:apiId/stage/METHOD/path -> .../apiId/stage/*
-    api_and_stage = "/".join(method_arn.split("/")[:2])
+DATA_ROUTES = ("POST/v1/query", "POST/v1/exec", "POST/v1/batch")
+
+
+def build_policy(principal_id: str, effect: str, method_arn: str, context: dict, role: str = None) -> dict:
+    # arn:aws:execute-api:region:acct:apiId/stage/METHOD/path -> .../apiId/stage
+    base = "/".join(method_arn.split("/")[:2])
+    statements = [{"Action": "execute-api:Invoke", "Effect": effect, "Resource": f"{base}/*"}]
+
+    if effect == "Allow":
+        if role == ADMIN:
+            # Admins manage tenants; they never run tenant SQL.
+            deny = [f"{base}/{route}" for route in DATA_ROUTES]
+        else:
+            # Tenant users can never reach admin routes.
+            deny = [f"{base}/*/v1/admin/*"]
+        statements.append({"Action": "execute-api:Invoke", "Effect": "Deny", "Resource": deny})
+
     policy = {
         "principalId": principal_id or "anonymous",
-        "policyDocument": {
-            "Version": "2012-10-17",
-            "Statement": [
-                {
-                    "Action": "execute-api:Invoke",
-                    "Effect": effect,
-                    "Resource": f"{api_and_stage}/*",
-                }
-            ],
-        },
+        "policyDocument": {"Version": "2012-10-17", "Statement": statements},
     }
     if context:
         policy["context"] = context
@@ -166,4 +171,4 @@ def lambda_handler(event, context):
     allowed, ctx = decide(claims, _get_status_cache().get)
     effect = "Allow" if allowed else "Deny"
     print(json.dumps({"auth": effect, "sub": claims.get("sub"), "tenant_id": claims.get("tenant_id")}))
-    return build_policy(claims.get("sub"), effect, event["methodArn"], ctx)
+    return build_policy(claims.get("sub"), effect, event["methodArn"], ctx, role=ctx.get("role"))
