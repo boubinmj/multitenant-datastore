@@ -4,7 +4,6 @@
 import os
 
 import aws_cdk as cdk
-
 from edge_api.edge_stack import EdgeStack
 
 # Same as worker-cluster: the whole team deploys to Ohio.

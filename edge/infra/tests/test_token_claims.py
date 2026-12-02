@@ -1,7 +1,6 @@
 import aws_cdk as cdk
 import pytest
 from aws_cdk.assertions import Match, Template
-
 from edge_api.edge_stack import EdgeStack
 from lambdas.pre_token.handler import build_claims, lambda_handler
 

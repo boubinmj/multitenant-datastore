@@ -6,7 +6,6 @@ import jwt
 import pytest
 from aws_cdk.assertions import Match, Template
 from cryptography.hazmat.primitives.asymmetric import rsa
-
 from edge_api.edge_stack import EdgeStack
 from lambdas.authorizer.handler import (
     StatusCache,
