@@ -19,3 +19,18 @@ cluster-deploy:
 
 cluster-destroy:
 	$(CLUSTER_CDK) destroy
+
+# ---------------------------------------------------------------------------
+# Edge layer (identity + API Gateway, ID-xx issues). Run from the repo root
+# with your venv active and AWS_PROFILE pointing at the team account.
+# ---------------------------------------------------------------------------
+EDGE_INFRA_DIR := edge/infra
+EDGE_CDK := cd $(EDGE_INFRA_DIR) && cdk
+
+.PHONY: edge-test edge-synth edge-diff edge-deploy edge-destroy
+
+edge-test: ; cd $(EDGE_INFRA_DIR) && python -m pytest tests -q
+edge-synth: ; $(EDGE_CDK) synth
+edge-diff: ; $(EDGE_CDK) diff
+edge-deploy: ; $(EDGE_CDK) deploy
+edge-destroy: ; $(EDGE_CDK) destroy
