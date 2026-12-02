@@ -30,7 +30,12 @@ EDGE_CDK := cd $(EDGE_INFRA_DIR) && cdk
 .PHONY: edge-test edge-synth edge-diff edge-deploy edge-destroy
 
 edge-test: ; cd $(EDGE_INFRA_DIR) && python -m pytest tests -q
-edge-synth: ; $(EDGE_CDK) synth
-edge-diff: ; $(EDGE_CDK) diff
-edge-deploy: ; $(EDGE_CDK) deploy
+edge-synth: edge-build ; $(EDGE_CDK) synth
+edge-diff: edge-build ; $(EDGE_CDK) diff
+edge-deploy: edge-build ; $(EDGE_CDK) deploy
 edge-destroy: ; $(EDGE_CDK) destroy
+
+# Vendors Linux (x86_64, Python 3.13) wheels for the authorizer Lambda.
+EDGE_AUTH_VENDOR := $(EDGE_INFRA_DIR)/lambdas/authorizer/_vendor
+.PHONY: edge-build
+edge-build: ; rm -rf $(EDGE_AUTH_VENDOR) && pip install -q --target $(EDGE_AUTH_VENDOR) --implementation cp --python-version 3.13 --only-binary=:all: --platform manylinux2014_x86_64 --platform manylinux_2_28_x86_64 -r edge/requirements.txt
