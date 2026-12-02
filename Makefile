@@ -39,3 +39,7 @@ edge-destroy: ; $(EDGE_CDK) destroy
 EDGE_AUTH_VENDOR := $(EDGE_INFRA_DIR)/lambdas/authorizer/_vendor
 .PHONY: edge-build
 edge-build: ; rm -rf $(EDGE_AUTH_VENDOR) && pip install -q --target $(EDGE_AUTH_VENDOR) --implementation cp --python-version 3.13 --only-binary=:all: --platform manylinux2014_x86_64 --platform manylinux_2_28_x86_64 -r edge/requirements.txt
+
+.PHONY: edge-tenant-usage edge-loadtest
+edge-tenant-usage: ; cd $(EDGE_INFRA_DIR) && python -m edge_api.tenant_usage $(or $(CMD),ensure) $(TENANT)
+edge-loadtest: ; python edge/scripts/loadtest.py --api $(API)

@@ -15,6 +15,7 @@ Every error returned by the edge API uses the same JSON body:
 | 415 | `UNSUPPORTED_MEDIA_TYPE` | Body is not `application/json` |
 | 429 | `THROTTLED` / `QUOTA_EXCEEDED` | Rate limit / quota hit (ID-07) |
 | 500 | `AUTHORIZER_ERROR` / `INTERNAL` | Something failed on our side |
+| 503 | `SERVICE_UNAVAILABLE` | Authorizer could not run (e.g. Lambda concurrency exhausted); retry with backoff |
 | 501 | `NOT_IMPLEMENTED` | Admin routes until the Tenant API (CP-04) is connected |
 
 **Backends (tenant router CL-08, Tenant API CP-04) should return errors in the same shape** so clients only parse one format. Suggested extra codes: `SQL_ERROR` (400), `TENANT_BUSY` (409), `QUERY_TIMEOUT` (504).
