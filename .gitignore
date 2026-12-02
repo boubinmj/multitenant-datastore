@@ -8,3 +8,6 @@ worker-cluster/infra/cdk.context.json
 .pytest_cache/
 */__pycache__/
 */.pytest_cache/
+# Edge layer: vendored Lambda deps built by `make edge-build`
+edge/infra/lambdas/authorizer/_vendor/
+edge/infra/cdk.out/
