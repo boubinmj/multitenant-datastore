@@ -175,3 +175,16 @@ class EdgeApi(Construct):
         admin(tenant, "DELETE")
         admin(tenant.add_resource("suspend"), "POST")
         admin(tenant.add_resource("resume"), "POST")
+
+        # ---- catch-all: unknown routes -> 404 NOT_FOUND (ID-06) --------
+        # Without this, an unknown path sent WITH an Authorization header
+        # comes back as a 403 signature error instead of 404.
+        not_found = _mock(404, error_body("NOT_FOUND", "Route not found"))
+        for parent in (self.api.root, v1):
+            parent.add_proxy(
+                default_integration=not_found,
+                any_method=True,
+                default_method_options=apigw.MethodOptions(
+                    method_responses=[apigw.MethodResponse(status_code="404")]
+                ),
+            )

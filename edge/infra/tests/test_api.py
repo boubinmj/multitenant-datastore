@@ -53,12 +53,14 @@ def test_authorizer_is_token_type_without_caching():
 def test_every_method_uses_custom_authorizer():
     methods = _template().find_resources("AWS::ApiGateway::Method")
     for m in methods.values():
+        if m["Properties"]["HttpMethod"] == "ANY":
+            continue  # 404 catch-all needs no auth
         assert m["Properties"]["AuthorizationType"] == "CUSTOM"
 
 
 def test_route_count():
-    # 3 data routes + 6 admin routes
-    _template().resource_count_is("AWS::ApiGateway::Method", 9)
+    # 3 data routes + 6 admin routes + 3 catch-all (404: /, /{proxy+}, /v1/{proxy+})
+    _template().resource_count_is("AWS::ApiGateway::Method", 12)
 
 
 def test_data_routes_validate_body():
@@ -86,3 +88,17 @@ def test_error_contract_gateway_responses():
                 "ResponseTemplates": {"application/json": Match.string_like_regexp('"error": \\{"code"')},
             },
         )
+
+
+def test_unknown_routes_return_404():
+    _template().has_resource_properties(
+        "AWS::ApiGateway::Method",
+        {
+            "HttpMethod": "ANY",
+            "Integration": {
+                "IntegrationResponses": [
+                    {"StatusCode": "404", "ResponseTemplates": {"application/json": Match.string_like_regexp("NOT_FOUND")}}
+                ]
+            },
+        },
+    )
