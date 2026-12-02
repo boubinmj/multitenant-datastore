@@ -1,6 +1,5 @@
 import aws_cdk as cdk
 from aws_cdk.assertions import Match, Template
-
 from edge_api.edge_stack import EdgeStack
 from lambdas.authorizer.handler import build_policy
 
