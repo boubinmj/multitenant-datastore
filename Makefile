@@ -46,3 +46,6 @@ edge-loadtest: ; python edge/scripts/loadtest.py --api $(API)
 
 .PHONY: edge-isolation
 edge-isolation: ; cd $(EDGE_INFRA_DIR) && EDGE_LIVE=1 python -m pytest tests_live -v -s
+
+.PHONY: sdk-test
+sdk-test: ; cd sdk && python -m pytest tests -q
