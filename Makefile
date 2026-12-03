@@ -43,3 +43,6 @@ edge-build: ; rm -rf $(EDGE_AUTH_VENDOR) && pip install -q --target $(EDGE_AUTH_
 .PHONY: edge-tenant-usage edge-loadtest
 edge-tenant-usage: ; cd $(EDGE_INFRA_DIR) && python -m edge_api.tenant_usage $(or $(CMD),ensure) $(TENANT)
 edge-loadtest: ; python edge/scripts/loadtest.py --api $(API)
+
+.PHONY: edge-isolation
+edge-isolation: ; cd $(EDGE_INFRA_DIR) && EDGE_LIVE=1 python -m pytest tests_live -v -s

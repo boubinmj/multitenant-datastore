@@ -87,16 +87,19 @@ class EdgeApi(Construct):
             ),
         )
 
-        # ID-03 authorizer. Results are cached 30 s per token so a flooding tenant
+        # ID-03 authorizer. Results are cached 10 s per token so a flooding tenant
         # doesn't exhaust Lambda concurrency for everyone (ID-07 load test).
-        # With the Lambda's 30 s status cache, suspension takes effect in <= 60 s.
+        # With the Lambda's 30 s status cache, suspension takes effect in <= 15 s (ID-08: 30 s).
         self.authorizer = apigw.TokenAuthorizer(
             self,
             "TokenAuthorizer",
             handler=authorizer_function,
             authorizer_name="mtds-jwt-authorizer",
-            results_cache_ttl=Duration.seconds(30),
+            results_cache_ttl=Duration.seconds(10),
         )
+        # Authorizer settings only reach the stage on a new deployment; fold them
+        # into the deployment hash so CDK redeploys whenever they change.
+        self.api.latest_deployment.add_to_logical_id({"authorizer_cache_ttl_s": 10})
         auth = dict(
             authorizer=self.authorizer,
             authorization_type=apigw.AuthorizationType.CUSTOM,

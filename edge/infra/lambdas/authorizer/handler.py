@@ -158,7 +158,7 @@ def _get_status_cache():
             return (item or {}).get("status")
 
         _status_cache = StatusCache(
-            lookup, ttl_seconds=int(os.environ.get("STATUS_CACHE_SECONDS", "30"))
+            lookup, ttl_seconds=int(os.environ.get("STATUS_CACHE_SECONDS", "5"))
         )
     return _status_cache
 

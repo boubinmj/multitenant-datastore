@@ -11,7 +11,7 @@ AUTHORIZER_DIR = Path(__file__).resolve().parent.parent / "lambdas" / "authorize
 
 # Owned by the control plane (CP-02, controller/infra). Fixed name by design.
 TENANTS_TABLE_NAME = "mtdb-dev-tenants"
-STATUS_CACHE_SECONDS = 30
+STATUS_CACHE_SECONDS = 5
 
 
 class TenantAuthorizer(Construct):
