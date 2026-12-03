@@ -42,10 +42,10 @@ def test_api_and_dev_stage_exist():
     t.has_resource_properties("AWS::ApiGateway::Stage", {"StageName": "dev"})
 
 
-def test_authorizer_is_token_type_with_30s_cache():
+def test_authorizer_is_token_type_with_short_cache():
     _template().has_resource_properties(
         "AWS::ApiGateway::Authorizer",
-        {"Type": "TOKEN", "AuthorizerResultTtlInSeconds": 30},
+        {"Type": "TOKEN", "AuthorizerResultTtlInSeconds": 10},
     )
 
 

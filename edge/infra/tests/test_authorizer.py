@@ -127,7 +127,7 @@ def test_authorizer_lambda_reads_tenants_table():
         {
             "Environment": {
                 "Variables": Match.object_like(
-                    {"TENANTS_TABLE": "mtdb-dev-tenants", "STATUS_CACHE_SECONDS": "30"}
+                    {"TENANTS_TABLE": "mtdb-dev-tenants", "STATUS_CACHE_SECONDS": "5"}
                 )
             }
         },
