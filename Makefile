@@ -49,3 +49,7 @@ edge-isolation: ; cd $(EDGE_INFRA_DIR) && EDGE_LIVE=1 python -m pytest tests_liv
 
 .PHONY: sdk-test
 sdk-test: ; cd sdk && python -m pytest tests -q
+
+.PHONY: console console-test
+console: ; python console/serve.py
+console-test: ; python -m pytest console/tests -q
