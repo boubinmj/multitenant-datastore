@@ -8,12 +8,26 @@ that echoes the authorizer context; until CP-04 is connected the admin routes
 return 501. Every error uses: {"error": {"code", "message", "request_id"}}.
 """
 
-from aws_cdk import Duration
+from aws_cdk import Duration, RemovalPolicy
 from aws_cdk import aws_apigateway as apigw
 from aws_cdk import aws_lambda as _lambda
+from aws_cdk import aws_logs as logs
 from constructs import Construct
 
 STAGE_NAME = "dev"
+
+# ID-11: one JSON line per request. status / latency_ms are unquoted so CloudWatch
+# metric filters can compare them as numbers.
+ACCESS_LOG_FORMAT = (
+    '{"request_id":"$context.requestId","tenant_id":"$context.authorizer.tenant_id",'
+    '"role":"$context.authorizer.role","method":"$context.httpMethod",'
+    '"resource":"$context.resourcePath","status":$context.status,'
+    '"latency_ms":$context.responseLatency,'
+    '"integration_latency_ms":"$context.integrationLatency",'
+    '"authorizer_latency_ms":"$context.authorizer.latency",'
+    '"error_code":"$context.error.responseType","ip":"$context.identity.sourceIp",'
+    '"xray_trace_id":"$context.xrayTraceId","time":"$context.requestTime"}'
+)
 
 
 def error_body(code: str, message: str) -> str:
@@ -72,18 +86,29 @@ class EdgeApi(Construct):
     ) -> None:
         super().__init__(scope, construct_id)
 
+        self.access_logs = logs.LogGroup(
+            self,
+            "AccessLogs",
+            log_group_name="/mtds/edge/api-access",
+            retention=logs.RetentionDays.TWO_WEEKS,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+
         self.api = apigw.RestApi(
             self,
             "Api",
             rest_api_name="mtds-api",
             description="Multi-tenant datastore edge API (ID-04)",
             endpoint_types=[apigw.EndpointType.REGIONAL],
-            cloud_watch_role=False,
+            cloud_watch_role=True,  # account-level role API Gateway needs for access logs (ID-11)
             api_key_source_type=apigw.ApiKeySourceType.AUTHORIZER,
             deploy_options=apigw.StageOptions(
                 stage_name=STAGE_NAME,
                 throttling_rate_limit=200,
                 throttling_burst_limit=400,
+                tracing_enabled=True,
+                access_log_destination=apigw.LogGroupLogDestination(self.access_logs),
+                access_log_format=apigw.AccessLogFormat.custom(ACCESS_LOG_FORMAT),
             ),
         )
 

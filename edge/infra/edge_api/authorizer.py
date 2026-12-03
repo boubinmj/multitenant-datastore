@@ -40,6 +40,7 @@ class TenantAuthorizer(Construct):
                 str(AUTHORIZER_DIR), exclude=["__pycache__", "*.pyc"]
             ),
             memory_size=256,
+            tracing=_lambda.Tracing.ACTIVE,  # ID-11: X-Ray
             timeout=Duration.seconds(5),
             environment={
                 "USER_POOL_ID": user_pool_id,

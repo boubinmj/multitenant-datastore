@@ -4,6 +4,7 @@ from constructs import Construct
 from edge_api.api import EdgeApi
 from edge_api.authorizer import TenantAuthorizer
 from edge_api.identity import Identity
+from edge_api.observability import EdgeObservability
 from edge_api.token_claims import TokenClaims
 
 
@@ -30,7 +31,17 @@ class EdgeStack(Stack):
             self, "EdgeApi", authorizer_function=self.authorizer.function
         )
 
+        self.observability = EdgeObservability(
+            self,
+            "Observability",
+            api=self.edge_api.api,
+            access_logs=self.edge_api.access_logs,
+            authorizer_function=self.authorizer.function,
+        )
+
         CfnOutput(self, "UserPoolId", value=self.identity.user_pool.user_pool_id)
+        CfnOutput(self, "DashboardUrl", value=self.observability.dashboard_url)
+        CfnOutput(self, "AccessLogGroup", value=self.edge_api.access_logs.log_group_name)
         CfnOutput(
             self, "SdkClientId", value=self.identity.sdk_client.user_pool_client_id
         )
