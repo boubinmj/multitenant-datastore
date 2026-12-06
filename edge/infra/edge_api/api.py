@@ -14,6 +14,8 @@ from aws_cdk import aws_lambda as _lambda
 from aws_cdk import aws_logs as logs
 from constructs import Construct
 
+from edge_api.data_plane import DataPlane, DataPlaneConfig
+
 STAGE_NAME = "dev"
 
 # ID-11: one JSON line per request. status / latency_ms are unquoted so CloudWatch
@@ -83,6 +85,7 @@ class EdgeApi(Construct):
         *,
         authorizer_function: _lambda.IFunction,
         tenant_api_function: _lambda.IFunction = None,
+        data_plane: DataPlaneConfig = None,
     ) -> None:
         super().__init__(scope, construct_id)
 
@@ -179,17 +182,34 @@ class EdgeApi(Construct):
 
         # ---- data routes (tenant users) --------------------------------
         v1 = self.api.root.add_resource("v1")
-        data_integration = _mock(200, DATA_MOCK_BODY)  # replaced in ID-05
+        # ID-05: proxy to the data plane when configured (cdk.json context), else mock.
+        self.data_plane = DataPlane(self, "DataPlane", config=data_plane) if data_plane else None
+        mock_integration = _mock(200, DATA_MOCK_BODY)
+        batch_unsupported = _mock(
+            501, error_body("NOT_IMPLEMENTED", "Batch is not supported by the data plane yet")
+        )
         for route, model in (("query", statement_model), ("exec", statement_model), ("batch", batch_model)):
-            v1.add_resource(route).add_method(
+            proxied = self.data_plane.integration_for(route) if self.data_plane else None
+            if proxied is not None:
+                integration = proxied
+            elif self.data_plane:
+                integration = batch_unsupported
+            else:
+                integration = mock_integration
+            method = v1.add_resource(route).add_method(
                 "POST",
-                data_integration,
+                integration,
                 request_validator=validator,
                 api_key_required=True,
                 request_models={"application/json": model},
-                method_responses=[apigw.MethodResponse(status_code="200")],
+                method_responses=[
+                    apigw.MethodResponse(status_code="200"),
+                    apigw.MethodResponse(status_code="501"),
+                ],
                 **auth,
             )
+            if proxied is not None:
+                self.data_plane.attach(method)
 
         # ---- admin routes (admins) -> Tenant API (CP-04) ---------------
         if tenant_api_function is not None:
