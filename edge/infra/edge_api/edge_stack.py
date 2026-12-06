@@ -3,6 +3,7 @@ from constructs import Construct
 
 from edge_api.api import EdgeApi
 from edge_api.authorizer import TenantAuthorizer
+from edge_api.data_plane import DataPlaneConfig
 from edge_api.identity import Identity
 from edge_api.observability import EdgeObservability
 from edge_api.token_claims import TokenClaims
@@ -28,7 +29,10 @@ class EdgeStack(Stack):
             ],
         )
         self.edge_api = EdgeApi(
-            self, "EdgeApi", authorizer_function=self.authorizer.function
+            self,
+            "EdgeApi",
+            authorizer_function=self.authorizer.function,
+            data_plane=DataPlaneConfig.from_context(self.node.try_get_context("dataPlane")),
         )
 
         self.observability = EdgeObservability(

@@ -13,6 +13,7 @@ import os
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 import boto3
 import jwt
@@ -191,9 +192,32 @@ def test_tenant_user_cannot_reach_admin(api, auth_a):
 
 # ---- data plane (needs ID-05) -------------------------------------------------
 
-@pytest.mark.skip(reason="needs ID-05: data routes still return a mock")
-def test_data_plane_cross_tenant_read():
-    """tenant-a creates a table + row; tenant-b's SELECT on it must fail / see nothing."""
+def _require_data_plane(api, token):
+    status, body = call(api, token=token)
+    if status == 200 and "note" in body:
+        pytest.skip("needs ID-05: data routes still return a mock")
+    if status == 404:
+        pytest.skip(f"tenant not provisioned on the data plane yet: {body}")
+    assert status == 200, body
+
+
+def test_data_plane_cross_tenant_read(api, auth_a, auth_b):
+    """tenant-a creates a table + row; tenant-b cannot see it."""
+    a, b = auth_a["AccessToken"], auth_b["AccessToken"]
+    _require_data_plane(api, a)
+    _require_data_plane(api, b)
+    table = f"iso_{uuid.uuid4().hex[:8]}"
+
+    status, body = call(api, path="v1/exec", token=a, body={"sql": f"CREATE TABLE {table} (secret TEXT)"})
+    assert status == 200, body
+    status, body = call(api, path="v1/exec", token=a,
+                        body={"sql": f"INSERT INTO {table} VALUES (?)", "params": ["tenant-a-only"]})
+    assert status == 200, body
+    status, body = call(api, token=a, body={"sql": f"SELECT secret FROM {table}"})
+    assert status == 200 and body["rows"] == [["tenant-a-only"]], body
+
+    status, body = call(api, token=b, body={"sql": f"SELECT secret FROM {table}"})
+    assert status == 400 and "no such table" in json.dumps(body), body
 
 
 # ---- suspension (runs last: flips tenant-b, always restores) -------------------
