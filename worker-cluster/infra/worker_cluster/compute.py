@@ -117,14 +117,17 @@ class WorkerService(Construct):
             removal_policy=RemovalPolicy.DESTROY,
         )
 
+        # Built locally by `cdk deploy` (needs Docker) and pushed to the bootstrap ECR
+        # repo; tasks pull it through the ECR endpoints. The router (CL-08) runs the same
+        # image with a different command.
+        self.image = ecs.ContainerImage.from_asset(
+            str(SERVICE_DIR),
+            platform=ecr_assets.Platform.LINUX_AMD64,
+        )
+
         task_definition.add_container(
             "Worker",
-            # Built locally by `cdk deploy` (needs Docker) and pushed to the
-            # bootstrap ECR repo; the task pulls it through the ECR endpoints.
-            image=ecs.ContainerImage.from_asset(
-                str(SERVICE_DIR),
-                platform=ecr_assets.Platform.LINUX_AMD64,
-            ),
+            image=self.image,
             port_mappings=[ecs.PortMapping(container_port=API_PORT)],
             # Read by PlacementConfig.from_env() and TenantsConfig.from_env(). Add
             # PLACEMENT_*_ATTR / TENANTS_*_ATTR here if the real tables' attribute names
@@ -139,7 +142,7 @@ class WorkerService(Construct):
             logging=ecs.LogDrivers.aws_logs(stream_prefix="worker", log_group=log_group),
         )
 
-        # Only reachable from inside the VPC (e.g. the controller, later).
+        # Only reachable from inside the VPC: the router (CL-08), and the controller later.
         self.security_group = ec2.SecurityGroup(self, "ServiceSg", vpc=vpc)
         self.security_group.add_ingress_rule(
             ec2.Peer.ipv4(vpc.vpc_cidr_block),

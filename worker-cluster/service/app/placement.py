@@ -10,6 +10,8 @@ Item shape (PROPOSED; the protocol still needs to be agreed with the control pla
     owner_task   S  current owner's task ID; absent when nobody owns the tenant
     epoch        N  +1 on every acquire; never decreases, never reset
     lease_until  N  Unix time in milliseconds; absent when released
+    owner_addr   S  owner's ip:port for the router (CL-08); absent when released, or when
+                    the owner didn't give one
 
 Items are never deleted: release keeps the epoch. If the epoch were reset, a new owner could
 reuse an old gen-{epoch} prefix in S3 and mix its writes with a stale owner's.
@@ -19,8 +21,8 @@ Env vars read by PlacementConfig.from_env():
     PLACEMENT_TABLE_NAME     required
     PLACEMENT_TABLE_REGION   optional, defaults to AWS_REGION
     PLACEMENT_ENDPOINT_URL   optional, e.g. http://localhost:8000 for DynamoDB Local
-    PLACEMENT_KEY_ATTR, PLACEMENT_OWNER_ATTR, PLACEMENT_EPOCH_ATTR, PLACEMENT_LEASE_ATTR
-                             optional, override attribute names if the real table differs
+    PLACEMENT_KEY_ATTR, PLACEMENT_OWNER_ATTR, PLACEMENT_EPOCH_ATTR, PLACEMENT_LEASE_ATTR,
+    PLACEMENT_ADDR_ATTR      optional, override attribute names if the real table differs
 """
 
 import functools
@@ -45,6 +47,7 @@ class PlacementConfig:
     owner_attr: str = "owner_task"
     epoch_attr: str = "epoch"
     lease_attr: str = "lease_until"
+    addr_attr: str = "owner_addr"
 
     @classmethod
     def from_env(cls) -> "PlacementConfig":
@@ -60,6 +63,7 @@ class PlacementConfig:
             owner_attr=os.environ.get("PLACEMENT_OWNER_ATTR", defaults.owner_attr),
             epoch_attr=os.environ.get("PLACEMENT_EPOCH_ATTR", defaults.epoch_attr),
             lease_attr=os.environ.get("PLACEMENT_LEASE_ATTR", defaults.lease_attr),
+            addr_attr=os.environ.get("PLACEMENT_ADDR_ATTR", defaults.addr_attr),
         )
 
 
@@ -69,6 +73,7 @@ class Lease:
     owner_task: str
     epoch: int
     lease_until_ms: int
+    owner_addr: str | None = None
 
 
 class LeaseConflict(Exception):
@@ -98,13 +103,14 @@ class PlacementClient:
             "dynamodb", region_name=config.region, endpoint_url=config.endpoint_url
         )
         self._now_ms = clock_ms or (lambda: int(time.time() * 1000))
-        # Each update below uses all three names. DynamoDB rejects unused ones, so keep it
-        # that way if you add an update.
+        # Every update below uses these three names; acquire and release also use #addr.
+        # DynamoDB rejects unused names, so each call passes exactly the names it uses.
         self._names = {
             "#owner": config.owner_attr,
             "#epoch": config.epoch_attr,
             "#lease": config.lease_attr,
         }
+        self._names_with_addr = {**self._names, "#addr": config.addr_attr}
 
     def _key(self, tenant_id: str) -> dict:
         return {self.config.key_attr: {"S": tenant_id}}
@@ -115,34 +121,48 @@ class PlacementClient:
 
     def _lease_from_item(self, tenant_id: str, item: dict) -> Lease:
         c = self.config
+        addr = item.get(c.addr_attr)
         return Lease(
             tenant_id=tenant_id,
             owner_task=item[c.owner_attr]["S"],
             epoch=int(item[c.epoch_attr]["N"]),
             lease_until_ms=int(item[c.lease_attr]["N"]),
+            owner_addr=addr["S"] if addr else None,
         )
 
     def acquire(
-        self, tenant_id: str, owner_task: str, lease_seconds: float = DEFAULT_LEASE_SECONDS
+        self,
+        tenant_id: str,
+        owner_task: str,
+        lease_seconds: float = DEFAULT_LEASE_SECONDS,
+        owner_addr: str | None = None,
     ) -> Lease:
         """Take ownership if nobody owns the tenant or the current lease has expired.
 
-        Bumps the epoch. Raises LeaseConflict if another task holds a valid lease.
+        Bumps the epoch. Records owner_addr for the router; without one, any previous
+        owner's address is removed so the router never sends requests to a stale task.
+        Raises LeaseConflict if another task holds a valid lease.
         """
         now = self._now_ms()
+        values = {
+            ":me": {"S": owner_task},
+            ":until": {"N": str(now + int(lease_seconds * 1000))},
+            ":one": {"N": "1"},
+            ":now": {"N": str(now)},
+        }
+        if owner_addr:
+            update = "SET #owner = :me, #lease = :until, #addr = :addr ADD #epoch :one"
+            values[":addr"] = {"S": owner_addr}
+        else:
+            update = "SET #owner = :me, #lease = :until REMOVE #addr ADD #epoch :one"
         try:
             resp = self._ddb.update_item(
                 TableName=self.config.table_name,
                 Key=self._key(tenant_id),
-                UpdateExpression="SET #owner = :me, #lease = :until ADD #epoch :one",
+                UpdateExpression=update,
                 ConditionExpression="attribute_not_exists(#owner) OR #lease < :now",
-                ExpressionAttributeNames=self._names,
-                ExpressionAttributeValues={
-                    ":me": {"S": owner_task},
-                    ":until": {"N": str(now + int(lease_seconds * 1000))},
-                    ":one": {"N": "1"},
-                    ":now": {"N": str(now)},
-                },
+                ExpressionAttributeNames=self._names_with_addr,
+                ExpressionAttributeValues=values,
                 ReturnValues="ALL_NEW",
             )
         except ClientError as exc:
@@ -187,9 +207,9 @@ class PlacementClient:
             self._ddb.update_item(
                 TableName=self.config.table_name,
                 Key=self._key(lease.tenant_id),
-                UpdateExpression="REMOVE #owner, #lease",
+                UpdateExpression="REMOVE #owner, #lease, #addr",
                 ConditionExpression="#owner = :me AND #epoch = :epoch",
-                ExpressionAttributeNames=self._names,
+                ExpressionAttributeNames=self._names_with_addr,
                 ExpressionAttributeValues={
                     ":me": {"S": lease.owner_task},
                     ":epoch": {"N": str(lease.epoch)},

@@ -1,5 +1,9 @@
-# Local smoke test: the worker plus DynamoDB Local standing in for the control-plane tables.
+# Local smoke test: worker + tenant router, with DynamoDB Local standing in for the
+# control-plane tables.
 #   cd worker-cluster/service && docker compose up --build
+#   curl -X POST localhost:8080/tenants/acme                     # worker: create tenant
+#   curl -X POST localhost:8081/tenants/acme/execute \
+#        -H 'Content-Type: application/json' -d '{"sql": "SELECT 1"}'   # via the router
 # Data is in memory on both sides and gone after `docker compose down`.
 services:
   dynamodb:
@@ -20,5 +24,21 @@ services:
       AWS_REGION: us-east-2
       AWS_ACCESS_KEY_ID: local
       AWS_SECRET_ACCESS_KEY: local
+      # Address written into placement for the router (on ECS it comes from task metadata).
+      WORKER_ADDR: worker:8080
     depends_on:
       - dynamodb
+
+  router:
+    build: .
+    command: ["uvicorn", "app.router:app", "--host", "0.0.0.0", "--port", "8080"]
+    ports:
+      - "8081:8080"
+    environment:
+      PLACEMENT_TABLE_NAME: placement
+      PLACEMENT_ENDPOINT_URL: http://dynamodb:8000
+      AWS_REGION: us-east-2
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
+    depends_on:
+      - worker  # the worker creates the tables
