@@ -10,7 +10,7 @@ def run(client, tenant, sql, params=None):
 
 
 def code(resp) -> str:
-    return resp.json()["detail"]["code"]
+    return resp.json()["error"]["code"]
 
 
 # ---- basics ---------------------------------------------------------------------
@@ -51,6 +51,47 @@ def test_invalid_tenant_id(client):
 def test_multiple_statements_rejected(client):
     client.post("/tenants/acme")
     assert run(client, "acme", "SELECT 1; SELECT 2").status_code == 400
+
+
+# ---- error format (the edge passes it to clients unchanged) ----------------------------
+
+
+def test_errors_use_edge_format_with_edge_request_id(client):
+    resp = client.post(
+        "/tenants/nobody/execute", json={"sql": "SELECT 1"}, headers={"X-Request-Id": "req-123"}
+    )
+    assert resp.json() == {
+        "error": {
+            "code": "WRONG_OWNER",
+            "message": "this task does not own the tenant",
+            "request_id": "req-123",
+        }
+    }
+
+
+def test_request_id_generated_when_missing(client):
+    error = client.post("/tenants/nobody/execute", json={"sql": "SELECT 1"}).json()["error"]
+    assert error["request_id"]
+
+
+def test_invalid_body_is_400_not_422(client):
+    client.post("/tenants/acme")
+    resp = client.post("/tenants/acme/execute", json={"params": []})
+    assert resp.status_code == 400
+    assert code(resp) == "INVALID_REQUEST"
+    assert "sql" in resp.json()["error"]["message"]
+
+
+def test_unknown_route_is_edge_format_404(client):
+    resp = client.get("/nope")
+    assert resp.status_code == 404
+    assert code(resp) == "NOT_FOUND"
+
+
+def test_lease_records_this_tasks_address(client, placement, monkeypatch):
+    monkeypatch.setattr(main, "WORKER_ADDR", "10.0.0.5:8080")
+    assert client.post("/tenants/acme").json()["owner_addr"] == "10.0.0.5:8080"
+    assert placement.get("acme").owner_addr == "10.0.0.5:8080"
 
 
 # ---- lease + epoch ----------------------------------------------------------------

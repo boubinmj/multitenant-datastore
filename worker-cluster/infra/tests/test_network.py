@@ -14,10 +14,22 @@ def template() -> Template:
     return Template.from_stack(stack)
 
 
-def test_single_private_subnet(template):
+def test_private_subnet_plus_alb_only_subnet_in_another_az(template):
     template.resource_count_is("AWS::EC2::VPC", 1)
-    template.resource_count_is("AWS::EC2::Subnet", 1)
-    template.has_resource_properties("AWS::EC2::Subnet", {"MapPublicIpOnLaunch": False})
+    subnets = template.find_resources("AWS::EC2::Subnet")
+    assert len(subnets) == 2
+    assert all(s["Properties"]["MapPublicIpOnLaunch"] is False for s in subnets.values())
+    # An ALB needs two AZs (CL-08); everything else stays in the first one.
+    azs = {repr(s["Properties"]["AvailabilityZone"]) for s in subnets.values()}
+    assert len(azs) == 2
+
+
+def test_endpoints_stay_in_the_workers_subnet_only(template):
+    interface = template.find_resources(
+        "AWS::EC2::VPCEndpoint", {"Properties": {"VpcEndpointType": "Interface"}}
+    )
+    for endpoint in interface.values():
+        assert len(endpoint["Properties"]["SubnetIds"]) == 1
 
 
 def test_no_internet_access(template):
