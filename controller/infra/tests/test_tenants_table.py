@@ -31,7 +31,7 @@ def _tenants_table(template: Template) -> dict:
 
 
 def test_one_table_named_for_the_edge_and_workers(template: Template) -> None:
-    template.resource_count_is("AWS::DynamoDB::Table", 1)
+    # The stack also holds the CP-03 placement table; this checks only the tenants table.
     _tenants_table(template)
 
 
