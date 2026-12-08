@@ -59,28 +59,6 @@ Same shape as the edge (docs/interfaces/errors.md):
 | 404 | `TENANT_NOT_FOUND` | unknown tenant |
 | 409 | `TENANT_EXISTS` / `INVALID_STATE` | create duplicate / e.g. resume an ACTIVE tenant |
 
-## Retries and state rules (CP-04)
-
-| Request | Tenant status | Result |
-|---|---|---|
-| create | does not exist | 202, writes `PROVISIONING`, starts `mtdb-dev-provision-tenant` |
-| create (same body again) | `PROVISIONING`, same quota | 202 again: treated as a retry, no second workflow |
-| create | any other case | 409 `TENANT_EXISTS` (ids are never reused, even after `DELETED`) |
-| suspend | `ACTIVE` / `SUSPENDED` | 200 (`SUSPENDED` is a no-op) |
-| resume | `SUSPENDED` | 200; anything else is 409 `INVALID_STATE` |
-| delete | `PROVISIONING` / `ACTIVE` / `SUSPENDED` | 202, writes `DELETING`, starts `mtdb-dev-delete-tenant` |
-| delete | `DELETING` / `DELETED` | 202 again, no second workflow |
-
-Status writes are conditional on the old status. Workflow execution names come from the item
-(`provision-<tenant>-<created_at>`, `delete-<tenant>-<updated_at>`), so a retry after a failed
-`StartExecution` starts the missing run and a retry after a successful one starts nothing.
-
-Workflow input (what CP-05 / CP-06 receive):
-`{"tenant_id", "quota", "created_at"}` for provision, `{"tenant_id", "requested_at"}` for delete.
-
-The Lambda ARN is in SSM at `/mtdb/dev/control-plane/tenant-api-lambda-arn` (stack
-`ControlPlaneStack`).
-
 ## Side effects the edge relies on
 
 - Status changes are written to `mtdb-dev-tenants.status`. The authorizer enforces them within ~15 s.

@@ -1,10 +1,9 @@
-"""Control-plane CDK stack: catalog tables (CP-02, CP-03) and the tenant API (CP-04)."""
+"""Control-plane CDK stack: catalog tables now; the tenant API and workflows later."""
 
 from aws_cdk import Stack
 from constructs import Construct
 
 from control_plane.placement_table import PlacementTable
-from control_plane.tenant_api import TenantApi
 from control_plane.tenants_table import TenantsTable
 
 
@@ -14,9 +13,3 @@ class ControlPlaneStack(Stack):
 
         self.tenants = TenantsTable(self, "Tenants")
         self.placement = PlacementTable(self, "Placement")
-        self.tenant_api = TenantApi(
-            self,
-            "TenantApi",
-            tenants_table=self.tenants.table,
-            placement_table=self.placement.table,
-        )
