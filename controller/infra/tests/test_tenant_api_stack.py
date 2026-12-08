@@ -119,10 +119,8 @@ def test_lambda_arn_published_to_ssm(template):
     )
 
 
-@pytest.mark.parametrize(
-    "workflow, old, new",
-    [("ProvisionWorkflow", "PROVISIONING", "ACTIVE"), ("DeleteWorkflow", "DELETING", "DELETED")],
-)
+# The provision workflow is CP-05 now: tests/test_provision_workflow.py.
+@pytest.mark.parametrize("workflow, old, new", [("DeleteWorkflow", "DELETING", "DELETED")])
 def test_placeholder_workflows_make_conditional_status_change(template, workflow, old, new):
     (sm,) = [
         r
