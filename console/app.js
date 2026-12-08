@@ -176,6 +176,30 @@ function notConnected() {
   render([]);
 }
 
+// The tenant API returns one page at a time (limit max 100) plus next_cursor; null on the last
+// page. Follow it to get the whole list. MAX_PAGES stops a runaway loop on a bad cursor.
+const PAGE_SIZE = 100;
+const MAX_PAGES = 100;
+
+async function fetchAllTenants() {
+  const all = [];
+  let cursor = null;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const q = new URLSearchParams({ limit: String(PAGE_SIZE) });
+    if (cursor) q.set("cursor", cursor);
+    const data = await api("GET", `v1/admin/tenants?${q}`);
+    all.push(...(data.tenants || []));
+    cursor = data.next_cursor;
+    if (!cursor) return { tenants: sortById(all), truncated: false };
+  }
+  return { tenants: sortById(all), truncated: true };
+}
+
+function sortById(tenants) {
+  // Pages come back in DynamoDB scan order, so sort the full list here.
+  return tenants.sort((a, b) => (a.tenant_id < b.tenant_id ? -1 : a.tenant_id > b.tenant_id ? 1 : 0));
+}
+
 async function refresh() {
   showError(null);
   if (sample) {
@@ -183,9 +207,9 @@ async function refresh() {
     return render(sample);
   }
   try {
-    const data = await api("GET", "v1/admin/tenants");
-    banner(null);
-    render(data.tenants || []);
+    const { tenants, truncated } = await fetchAllTenants();
+    banner(truncated ? `Showing the first ${PAGE_SIZE * MAX_PAGES} tenants only.` : null);
+    render(tenants);
   } catch (e) {
     if (e.status === 501) notConnected();
     else showError(e);
