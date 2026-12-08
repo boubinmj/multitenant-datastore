@@ -12,4 +12,4 @@ ignore = ["E501"]
 
 [lint.isort]
 # Our own packages, so they're grouped after third-party imports.
-known-first-party = ["app", "worker_cluster"]
+known-first-party = ["app", "worker_cluster", "control_plane"]
