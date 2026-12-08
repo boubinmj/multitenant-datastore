@@ -3,6 +3,7 @@
 from aws_cdk import Stack
 from constructs import Construct
 
+from control_plane.placement_table import PlacementTable
 from control_plane.tenants_table import TenantsTable
 
 
@@ -11,3 +12,4 @@ class ControlPlaneStack(Stack):
         super().__init__(scope, construct_id, **kwargs)
 
         self.tenants = TenantsTable(self, "Tenants")
+        self.placement = PlacementTable(self, "Placement")
