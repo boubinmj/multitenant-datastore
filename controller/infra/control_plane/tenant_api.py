@@ -1,0 +1,156 @@
+"""CP-04: the tenant API Lambda and the workflows it starts.
+
+The Lambda (lambdas/tenant_api/handler.py) serves the edge admin routes with Lambda proxy
+integration. Contract: docs/interfaces/tenant-api.md.
+
+Its ARN goes to SSM (`TENANT_API_ARN_PARAMETER`) so the edge stack can look it up and pass it to
+`EdgeApi(tenant_api_function=...)` without a CloudFormation export between the two stacks.
+
+The two state machines are PLACEHOLDERS until CP-05 (provision) and CP-06 (delete) replace
+their definitions. They only finish the status change, so the admin flow works end to end:
+    provision: PROVISIONING -> ACTIVE
+    delete:    DELETING -> DELETED
+Both are conditional on the old status, like every other writer of the tenants table.
+The state machine names and input shapes are the contract CP-05/CP-06 keep:
+    provision input: {"tenant_id", "quota", "created_at"}
+    delete input:    {"tenant_id", "requested_at"}
+"""
+
+from pathlib import Path
+
+from aws_cdk import CfnOutput, Duration, RemovalPolicy
+from aws_cdk import aws_dynamodb as dynamodb
+from aws_cdk import aws_lambda as _lambda
+from aws_cdk import aws_logs as logs
+from aws_cdk import aws_ssm as ssm
+from aws_cdk import aws_stepfunctions as sfn
+from aws_cdk import aws_stepfunctions_tasks as tasks
+from constructs import Construct
+
+from control_plane.tenants_table import ACTIVE, DELETED, DELETING, PROVISIONING
+
+LAMBDA_DIR = Path(__file__).resolve().parent.parent / "lambdas" / "tenant_api"
+
+FUNCTION_NAME = "mtdb-dev-tenant-api"
+PROVISION_STATE_MACHINE_NAME = "mtdb-dev-provision-tenant"
+DELETE_STATE_MACHINE_NAME = "mtdb-dev-delete-tenant"
+TENANT_API_ARN_PARAMETER = "/mtdb/dev/control-plane/tenant-api-lambda-arn"
+
+
+def _finish_status(
+    scope: Construct, construct_id: str, table: dynamodb.ITable, old: str, new: str
+) -> sfn.IChainable:
+    """Conditional `status: old -> new` on the tenant in the execution input."""
+    update = tasks.DynamoUpdateItem(
+        scope,
+        construct_id,
+        table=table,
+        key={
+            "tenant_id": tasks.DynamoAttributeValue.from_string(
+                sfn.JsonPath.string_at("$.tenant_id")
+            )
+        },
+        update_expression="SET #s = :new, updated_at = :now",
+        condition_expression="#s = :old",
+        expression_attribute_names={"#s": "status"},
+        expression_attribute_values={
+            ":new": tasks.DynamoAttributeValue.from_string(new),
+            ":old": tasks.DynamoAttributeValue.from_string(old),
+            ":now": tasks.DynamoAttributeValue.from_string(
+                sfn.JsonPath.string_at("$$.State.EnteredTime")
+            ),
+        },
+        result_path=sfn.JsonPath.DISCARD,
+    )
+    # Status already moved (a retry, or another writer): nothing left to do.
+    already = sfn.Succeed(scope, f"{construct_id}AlreadyDone")
+    update.add_catch(already, errors=["DynamoDB.ConditionalCheckFailedException"])
+    return update
+
+
+class TenantApi(Construct):
+    """The CP-04 Lambda, its placeholder workflows, and the SSM parameter with its ARN."""
+
+    def __init__(
+        self,
+        scope: Construct,
+        construct_id: str,
+        *,
+        tenants_table: dynamodb.ITable,
+        placement_table: dynamodb.ITable,
+    ) -> None:
+        super().__init__(scope, construct_id)
+
+        self.provision_state_machine = sfn.StateMachine(
+            self,
+            "ProvisionWorkflow",
+            state_machine_name=PROVISION_STATE_MACHINE_NAME,
+            comment="PLACEHOLDER until CP-05: marks the tenant ACTIVE",
+            definition_body=sfn.DefinitionBody.from_chainable(
+                _finish_status(self, "MarkActive", tenants_table, PROVISIONING, ACTIVE)
+            ),
+            timeout=Duration.minutes(15),
+        )
+        self.delete_state_machine = sfn.StateMachine(
+            self,
+            "DeleteWorkflow",
+            state_machine_name=DELETE_STATE_MACHINE_NAME,
+            comment="PLACEHOLDER until CP-06: marks the tenant DELETED",
+            definition_body=sfn.DefinitionBody.from_chainable(
+                _finish_status(self, "MarkDeleted", tenants_table, DELETING, DELETED)
+            ),
+            timeout=Duration.minutes(15),
+        )
+
+        log_group = logs.LogGroup(
+            self,
+            "Logs",
+            log_group_name=f"/aws/lambda/{FUNCTION_NAME}",
+            retention=logs.RetentionDays.TWO_WEEKS,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+
+        self.function = _lambda.Function(
+            self,
+            "Function",
+            function_name=FUNCTION_NAME,
+            runtime=_lambda.Runtime.PYTHON_3_13,
+            architecture=_lambda.Architecture.X86_64,
+            handler="handler.lambda_handler",
+            code=_lambda.Code.from_asset(str(LAMBDA_DIR), exclude=["__pycache__", "*.pyc"]),
+            memory_size=256,
+            timeout=Duration.seconds(10),
+            tracing=_lambda.Tracing.ACTIVE,
+            log_group=log_group,
+            environment={
+                "TENANTS_TABLE_NAME": tenants_table.table_name,
+                "PLACEMENT_TABLE_NAME": placement_table.table_name,
+                "PROVISION_STATE_MACHINE_ARN": self.provision_state_machine.state_machine_arn,
+                "DELETE_STATE_MACHINE_ARN": self.delete_state_machine.state_machine_arn,
+            },
+            description="CP-04: tenant admin API (create / get / list / suspend / resume / delete)",
+        )
+
+        tenants_table.grant_read_write_data(self.function)
+        placement_table.grant_read_data(self.function)
+        self.provision_state_machine.grant_start_execution(self.function)
+        self.delete_state_machine.grant_start_execution(self.function)
+
+        ssm.StringParameter(
+            self,
+            "FunctionArnParameter",
+            parameter_name=TENANT_API_ARN_PARAMETER,
+            string_value=self.function.function_arn,
+            description="CP-04 tenant API Lambda ARN, for the edge admin routes (ID-04)",
+        )
+
+        CfnOutput(self, "TenantApiFunctionName", value=self.function.function_name)
+        CfnOutput(self, "TenantApiFunctionArn", value=self.function.function_arn)
+        CfnOutput(
+            self,
+            "ProvisionStateMachineArn",
+            value=self.provision_state_machine.state_machine_arn,
+        )
+        CfnOutput(
+            self, "DeleteStateMachineArn", value=self.delete_state_machine.state_machine_arn
+        )
