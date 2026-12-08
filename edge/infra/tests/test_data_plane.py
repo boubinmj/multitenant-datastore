@@ -44,7 +44,7 @@ def test_query_and_exec_proxy_to_execute_with_tenant_from_token():
     t.has_resource_properties("AWS::ApiGateway::Method", {"Integration": Match.object_like({
         "Type": "HTTP_PROXY",
         "ConnectionType": "VPC_LINK",
-        "IntegrationTarget": LISTENER,
+        "IntegrationTarget": "arn:aws:elasticloadbalancing:us-east-2:123456789012:loadbalancer/app/mtds-router/abc",
         "IntegrationHttpMethod": "POST",
         "Uri": f"http://{CTX['albDns']}:80/tenants/{{tenant_id}}/execute",
         "RequestParameters": {
@@ -80,3 +80,10 @@ def test_alb_allows_vpc_link_in():
 def test_missing_keys_fail_loudly():
     with pytest.raises(ValueError, match="targetArn"):
         DataPlaneConfig.from_context({"albDns": "x", "vpcId": "v", "subnetIds": ["s"], "albSecurityGroupId": "g"})
+
+
+def test_listener_arn_is_converted_to_load_balancer_arn():
+    from edge_api.data_plane import load_balancer_arn
+    lb = "arn:aws:elasticloadbalancing:us-east-2:1:loadbalancer/app/name/abc"
+    assert load_balancer_arn("arn:aws:elasticloadbalancing:us-east-2:1:listener/app/name/abc/def") == lb
+    assert load_balancer_arn(lb) == lb

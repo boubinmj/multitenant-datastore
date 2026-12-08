@@ -1,6 +1,16 @@
 {
   "app": "python3 app.py",
   "context": {
-    "dataPlane": null
+    "dataPlane": {
+      "albDns": "internal-Worker-Route-PekZdWeL227q-14647047.us-east-2.elb.amazonaws.com",
+      "targetArn": "arn:aws:elasticloadbalancing:us-east-2:257656107916:listener/app/Worker-Route-PekZdWeL227q/88f3143e14b0b59f/d085d6103d70c171",
+      "vpcId": "vpc-05bf7946d900eb38f",
+      "subnetIds": [
+        "subnet-012f7f126da02a061",
+        "subnet-060823f0d056f6252"
+      ],
+      "albSecurityGroupId": "sg-0db80f42bde5c3cf7",
+      "port": 80
+    }
   }
 }
