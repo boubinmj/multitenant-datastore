@@ -19,10 +19,22 @@ from constructs import Construct
 REQUIRED_KEYS = ("albDns", "targetArn", "vpcId", "subnetIds", "albSecurityGroupId")
 
 
+def load_balancer_arn(arn: str) -> str:
+    """API Gateway's IntegrationTarget needs the load balancer ARN, not a listener ARN.
+
+    ...:listener/app/NAME/LB_ID/LISTENER_ID  ->  ...:loadbalancer/app/NAME/LB_ID
+    """
+    if ":listener/" not in arn:
+        return arn
+    prefix, rest = arn.split(":listener/", 1)
+    kind, name, lb_id = rest.split("/")[:3]
+    return f"{prefix}:loadbalancer/{kind}/{name}/{lb_id}"
+
+
 @dataclass(frozen=True)
 class DataPlaneConfig:
     alb_dns: str
-    target_arn: str  # ALB listener ARN (CloudFormation Integration.IntegrationTarget)
+    target_arn: str  # load balancer ARN (API Gateway rejects listener ARNs)
     vpc_id: str
     subnet_ids: tuple
     alb_security_group_id: str
@@ -40,7 +52,7 @@ class DataPlaneConfig:
             raise ValueError(f"cdk.json context dataPlane is missing: {', '.join(missing)}")
         return cls(
             alb_dns=ctx["albDns"],
-            target_arn=ctx["targetArn"],
+            target_arn=load_balancer_arn(ctx["targetArn"]),
             vpc_id=ctx["vpcId"],
             subnet_ids=tuple(ctx["subnetIds"]),
             alb_security_group_id=ctx["albSecurityGroupId"],
