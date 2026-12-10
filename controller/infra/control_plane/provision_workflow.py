@@ -19,7 +19,8 @@ for retries after a failed run (lambdas/tenant_api/handler.py, `start_workflow`)
 2. Assign an owner: `pick_owner` (outside the VPC) lists the worker tasks and ranks them, the
    live owner first, then least loaded. STAND-IN for the CP-07 placement controller.
 3. `create_db` (inside the worker VPC) calls `POST /tenants/{id}` on the chosen task, which
-   takes the lease and creates `{id}.db` (CL-06). An existing file counts as done.
+   takes the lease and creates `{id}.db` (CL-06). An existing file (409 TENANT_EXISTS) counts
+   as done only if the placement table shows that task holding a live lease.
 4. PROVISIONING -> ACTIVE, conditional on the status and on the key ARN this run saved.
 
 Every conditional write that fails sends the run back to LoadTenant, which decides again from
@@ -30,8 +31,9 @@ and this key) and ScheduleKeyDeletion (7 days), then fails the run. The tenant s
 PROVISIONING with no key, so the client's next create starts `-r1` from a clean row. If the
 status moved on (DELETING), the key stays on the row for CP-06 to delete.
 Not rolled back: a .db file and lease already on a worker. The worker has no endpoint to drop
-them yet; the next attempt reuses them (pick_owner puts the live owner first, and the worker
-answers 409 TENANT_EXISTS), so the retry still converges.
+them yet. While the lease is live, the next attempt reuses them (pick_owner puts the live owner
+first; create_db accepts its 409 TENANT_EXISTS). Once the lease has lapsed, that task's file is
+stale: create_db skips it and places the tenant on another task, or fails with NoLiveLease.
 
 Cross-stack inputs come from SSM parameters the worker cluster stack publishes (resolved at
 deploy time, so `cdk synth` needs no lookups): WORKER_*_PARAMETER below.
@@ -156,7 +158,8 @@ class ProvisionSteps(Construct):
         )
 
         # create_db talks to the workers on :8080, so it runs in their VPC (private subnet,
-        # no internet). The worker security group already admits the whole VPC CIDR.
+        # no internet). The worker security group already admits the whole VPC CIDR. It also
+        # reads the placement table (HTTPS through the VPC's DynamoDB gateway endpoint).
         vpc = ec2.Vpc.from_vpc_attributes(
             self,
             "WorkerVpc",
@@ -176,11 +179,15 @@ class ProvisionSteps(Construct):
             self,
             "CreateDbSg",
             vpc=vpc,
-            description="CP-05 create_db Lambda: outbound to the worker API only",
+            description="CP-05 create_db Lambda: outbound to the worker API and DynamoDB only",
             allow_all_outbound=False,
         )
         self.create_db_security_group.add_egress_rule(
             ec2.Peer.any_ipv4(), ec2.Port.tcp(WORKER_PORT), "Worker API (CL-03)"
+        )
+        # The subnet has no internet route, so 443 only reaches the gateway endpoints.
+        self.create_db_security_group.add_egress_rule(
+            ec2.Peer.any_ipv4(), ec2.Port.tcp(443), "DynamoDB gateway endpoint (placement read)"
         )
         self.create_db = self._function(
             "CreateDbFunction",
@@ -188,11 +195,16 @@ class ProvisionSteps(Construct):
             "create_db.lambda_handler",
             code,
             description="CP-05: ask the chosen worker task to take the tenant and create its .db",
-            environment={"WORKER_TIMEOUT_SECONDS": "5"},
+            environment={
+                "PLACEMENT_TABLE_NAME": placement_table.table_name,
+                "WORKER_TIMEOUT_SECONDS": "5",
+            },
             vpc=vpc,
             vpc_subnets=ec2.SubnetSelection(subnets=[subnet]),
             security_groups=[self.create_db_security_group],
         )
+        # A 409 TENANT_EXISTS only counts if the placement table shows that task's live lease.
+        placement_table.grant_read_data(self.create_db)
 
         # ---- Definition ------------------------------------------------------------------
         load = tasks.DynamoGetItem(

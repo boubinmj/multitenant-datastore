@@ -1,21 +1,26 @@
 """CP-05 provision step: tell the chosen worker task to take the tenant and create its .db.
 
-Runs INSIDE the worker VPC (the worker API on :8080 only accepts traffic from the VPC). It makes
-no AWS calls, so it needs no VPC endpoints.
+Runs INSIDE the worker VPC (the worker API on :8080 only accepts traffic from the VPC). Its one
+AWS call, a placement-table read, goes through the VPC's DynamoDB gateway endpoint.
 
 Tries `candidates` (from pick_owner) in order with `POST http://{addr}/tenants/{tenant_id}`:
 - 201: the task took the lease and created `{tenant_id}.db`. Done.
-- 409 TENANT_EXISTS: the file is already on that task (an earlier attempt got this far). Done.
+- 409 TENANT_EXISTS: the file is already on that task (an earlier attempt got this far). The
+  worker answers this before it looks at the lease, so it does NOT mean the task owns the
+  tenant. Done only if the placement table shows a live lease held by this address; otherwise
+  the file is stale (lease lost or expired), and we try the next candidate.
 - 409 WRONG_OWNER: another task holds the lease. Try the next candidate.
 - anything else (timeout, refused, 5xx): try the next candidate, remember the failure.
 
 If nobody accepted: WorkerUnavailable when some task could not be reached (the workflow
-retries), NoOwnerAccepted when every task said WRONG_OWNER (the workflow rolls back).
+retries); otherwise NoLiveLease when a task had a stale file, or NoOwnerAccepted when every task
+said WRONG_OWNER (both roll back: retrying can't help until the worker re-acquires the lease).
 
 Input:  {"tenant_id": "acme-corp", "candidates": ["10.0.1.23:8080", ...]}
-Output: {"owner_addr", "owner_task", "epoch", "created"}  (owner_task / epoch only on 201)
+Output: {"owner_addr", "owner_task", "epoch", "created"}
 
 Environment:
+    PLACEMENT_TABLE_NAME     mtdb-dev-placement
     WORKER_TIMEOUT_SECONDS   per-request timeout (default 5)
 """
 
@@ -25,9 +30,12 @@ import json
 import logging
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from typing import Any
+
+import boto3
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -46,8 +54,50 @@ class NoOwnerAccepted(Exception):
     """Every candidate answered WRONG_OWNER: another task owns the tenant but isn't listed."""
 
 
+class NoLiveLease(Exception):
+    """A task has the tenant's file but no live lease, and no other candidate took the tenant."""
+
+
 class InvalidInput(Exception):
     """Bad tenant_id or address in the step input (a bug upstream; not retried)."""
+
+
+# Copied from control_plane/placement_table.py (checked by tests/test_provision_lambdas.py).
+TENANT_KEY = "tenant_id"
+OWNER_TASK = "owner_task"
+EPOCH = "epoch"
+LEASE_UNTIL = "lease_until"
+OWNER_ADDR = "owner_addr"
+# The worker stops serving this long before its lease_until (LEASE_SAFETY_MARGIN_MS in the
+# worker's main.py), so a lease closer to expiry than this doesn't count as live.
+LEASE_SAFETY_MARGIN_MS = 2000
+
+dynamodb: Any = None  # built on first use; tests swap in their own
+
+
+def _dynamodb() -> Any:
+    global dynamodb
+    if dynamodb is None:
+        dynamodb = boto3.client("dynamodb")
+    return dynamodb
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def live_lease(tenant_id: str, addr: str) -> dict | None:
+    """The tenant's placement item if `addr` holds a live lease on it (consistent read)."""
+    item = _dynamodb().get_item(
+        TableName=os.environ["PLACEMENT_TABLE_NAME"],
+        Key={TENANT_KEY: {"S": tenant_id}},
+        ConsistentRead=True,
+    ).get("Item")
+    if not item or OWNER_TASK not in item or item.get(OWNER_ADDR, {}).get("S") != addr:
+        return None
+    if int(item.get(LEASE_UNTIL, {"N": "0"})["N"]) - LEASE_SAFETY_MARGIN_MS <= _now_ms():
+        return None
+    return item
 
 
 def _error_code(body: bytes) -> str | None:
@@ -88,6 +138,7 @@ def lambda_handler(event: dict, _context: Any = None) -> dict:
 
     timeout = float(os.environ.get("WORKER_TIMEOUT_SECONDS", "5"))
     unreachable: list[str] = []
+    stale: list[str] = []
     for addr in candidates:
         try:
             status, body = post(f"http://{addr}/tenants/{tenant_id}", timeout)
@@ -108,11 +159,24 @@ def lambda_handler(event: dict, _context: Any = None) -> dict:
                 "created": True,
             }
         if status == 409 and code == "TENANT_EXISTS":
-            return {"owner_addr": addr, "owner_task": None, "epoch": None, "created": False}
+            lease = live_lease(tenant_id, addr)
+            if lease is not None:
+                return {
+                    "owner_addr": addr,
+                    "owner_task": lease[OWNER_TASK]["S"],
+                    "epoch": int(lease[EPOCH]["N"]),
+                    "created": False,
+                }
+            logger.warning(json.dumps({"tenant_id": tenant_id, "addr": addr,
+                                       "stale_file": "no live lease held by this task"}))
+            stale.append(addr)
+            continue
         if status == 409 and code == "WRONG_OWNER":
             continue
         unreachable.append(addr)
 
     if unreachable:
         raise WorkerUnavailable(f"no worker accepted {tenant_id}; failed: {unreachable}")
+    if stale:
+        raise NoLiveLease(f"{tenant_id}.db exists on {stale} but no live lease is held there")
     raise NoOwnerAccepted(f"every candidate refused {tenant_id} with WRONG_OWNER")

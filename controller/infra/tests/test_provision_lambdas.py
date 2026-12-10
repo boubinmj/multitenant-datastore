@@ -17,11 +17,14 @@ PLACEMENT = "mtdb-dev-placement"
 NOW_MS = 1_800_000_000_000
 
 
-def test_placement_attribute_names_match_cp03():
-    assert pick_owner.TENANT_KEY == placement_contract.TENANT_KEY
-    assert pick_owner.OWNER_TASK == placement_contract.OWNER_TASK
-    assert pick_owner.LEASE_UNTIL == placement_contract.LEASE_UNTIL
-    assert pick_owner.OWNER_ADDR == placement_contract.OWNER_ADDR
+@pytest.mark.parametrize("module", [pick_owner, create_db])
+def test_placement_attribute_names_match_cp03(module):
+    assert module.TENANT_KEY == placement_contract.TENANT_KEY
+    assert module.OWNER_TASK == placement_contract.OWNER_TASK
+    assert module.LEASE_UNTIL == placement_contract.LEASE_UNTIL
+    assert module.OWNER_ADDR == placement_contract.OWNER_ADDR
+    if hasattr(module, "EPOCH"):
+        assert module.EPOCH == placement_contract.EPOCH
 
 
 # ---- pick_owner ---------------------------------------------------------------------------
@@ -60,15 +63,14 @@ class FakeEcs:
 
 
 @pytest.fixture
-def placement(monkeypatch):
+def placement_table(monkeypatch):
+    """moto placement table; both Lambdas read it with NOW_MS as the clock."""
     monkeypatch.setenv("AWS_DEFAULT_REGION", REGION)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
     monkeypatch.setenv("PLACEMENT_TABLE_NAME", PLACEMENT)
-    monkeypatch.setenv("WORKER_CLUSTER_NAME", "workers")
-    monkeypatch.setenv("WORKER_SERVICE_NAME", "worker-svc")
-    monkeypatch.setenv("WORKER_PORT", "8080")
     monkeypatch.setattr(pick_owner, "_now_ms", lambda: NOW_MS)
+    monkeypatch.setattr(create_db, "_now_ms", lambda: NOW_MS)
     with mock_aws():
         client = boto3.client("dynamodb", region_name=REGION)
         client.create_table(
@@ -77,11 +79,21 @@ def placement(monkeypatch):
             AttributeDefinitions=[{"AttributeName": "tenant_id", "AttributeType": "S"}],
             BillingMode="PAY_PER_REQUEST",
         )
+        monkeypatch.setattr(create_db, "dynamodb", client)
+        yield client
 
-        def use_ecs(ecs):
-            monkeypatch.setattr(pick_owner, "aws", pick_owner.Aws(dynamodb=client, ecs=ecs))
 
-        yield client, use_ecs
+@pytest.fixture
+def placement(monkeypatch, placement_table):
+    monkeypatch.setenv("WORKER_CLUSTER_NAME", "workers")
+    monkeypatch.setenv("WORKER_SERVICE_NAME", "worker-svc")
+    monkeypatch.setenv("WORKER_PORT", "8080")
+    client = placement_table
+
+    def use_ecs(ecs):
+        monkeypatch.setattr(pick_owner, "aws", pick_owner.Aws(dynamodb=client, ecs=ecs))
+
+    yield client, use_ecs
 
 
 def _lease(client, tenant, addr, until_ms, epoch=1):
@@ -216,10 +228,66 @@ def test_created_on_first_candidate(workers):
     assert calls == ["/tenants/acme-corp"]
 
 
-def test_existing_file_counts_as_done(workers):
+def test_existing_file_with_live_lease_counts_as_done(workers, placement_table):
     addr, _ = workers({"/tenants/acme-corp": EXISTS})
+    _lease(placement_table, "acme-corp", addr, NOW_MS + 20_000, epoch=4)
     out = create_db.lambda_handler({"tenant_id": "acme-corp", "candidates": [addr]})
-    assert out == {"owner_addr": addr, "owner_task": None, "epoch": None, "created": False}
+    assert out == {"owner_addr": addr, "owner_task": f"task-{addr}", "epoch": 4,
+                   "created": False}
+
+
+# Regression (PR #73 review): the worker answers TENANT_EXISTS as soon as the file exists,
+# before it checks the lease. A leftover .db without a live lease must not count as placed,
+# or the workflow would mark the tenant ACTIVE with nobody serving it.
+
+
+def test_leftover_db_without_lease_is_not_success(workers, placement_table):
+    addr, _ = workers({"/tenants/acme-corp": EXISTS})  # no placement item at all
+    with pytest.raises(create_db.NoLiveLease):
+        create_db.lambda_handler({"tenant_id": "acme-corp", "candidates": [addr]})
+
+
+def test_leftover_db_with_released_lease_is_not_success(workers, placement_table):
+    addr, _ = workers({"/tenants/acme-corp": EXISTS})
+    placement_table.put_item(TableName=PLACEMENT, Item={"tenant_id": {"S": "acme-corp"},
+                                                        "epoch": {"N": "4"}})
+    with pytest.raises(create_db.NoLiveLease):
+        create_db.lambda_handler({"tenant_id": "acme-corp", "candidates": [addr]})
+
+
+@pytest.mark.parametrize(
+    "lease_until",
+    [NOW_MS - 1, NOW_MS + 1_000],  # expired; inside the worker's 2 s safety margin
+)
+def test_leftover_db_with_expiring_lease_is_not_success(workers, placement_table, lease_until):
+    addr, _ = workers({"/tenants/acme-corp": EXISTS})
+    _lease(placement_table, "acme-corp", addr, lease_until)
+    with pytest.raises(create_db.NoLiveLease):
+        create_db.lambda_handler({"tenant_id": "acme-corp", "candidates": [addr]})
+
+
+def test_leftover_db_while_another_task_holds_lease_is_not_success(workers, placement_table):
+    addr, _ = workers({"/tenants/acme-corp": EXISTS})
+    _lease(placement_table, "acme-corp", "10.9.9.9:8080", NOW_MS + 20_000)
+    with pytest.raises(create_db.NoLiveLease):
+        create_db.lambda_handler({"tenant_id": "acme-corp", "candidates": [addr]})
+
+
+def test_leftover_db_is_skipped_for_next_candidate(workers, placement_table):
+    stale, stale_calls = workers({"/tenants/acme-corp": EXISTS})
+    fresh, fresh_calls = workers({"/tenants/acme-corp": CREATED})
+    _lease(placement_table, "acme-corp", stale, NOW_MS - 1)
+    out = create_db.lambda_handler({"tenant_id": "acme-corp", "candidates": [stale, fresh]})
+    assert out["created"] is True
+    assert stale_calls == fresh_calls == ["/tenants/acme-corp"]
+
+
+def test_unreachable_beats_stale_so_the_workflow_retries(workers, placement_table):
+    stale, _ = workers({"/tenants/acme-corp": EXISTS})
+    with pytest.raises(create_db.WorkerUnavailable):
+        create_db.lambda_handler(
+            {"tenant_id": "acme-corp", "candidates": [stale, _closed_port()]}
+        )
 
 
 def test_wrong_owner_moves_to_next_candidate(workers):
@@ -230,8 +298,9 @@ def test_wrong_owner_moves_to_next_candidate(workers):
     assert busy_calls == free_calls == ["/tenants/acme-corp"]
 
 
-def test_older_detail_error_shape_is_understood(workers):
+def test_older_detail_error_shape_is_understood(workers, placement_table):
     addr, _ = workers({"/tenants/acme-corp": (409, {"detail": {"code": "TENANT_EXISTS"}})})
+    _lease(placement_table, "acme-corp", addr, NOW_MS + 20_000)
     out = create_db.lambda_handler({"tenant_id": "acme-corp", "candidates": [addr]})
     assert out["created"] is False
 

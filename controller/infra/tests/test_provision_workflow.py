@@ -91,18 +91,36 @@ def test_step_lambdas(stack_json):
     assert create["Handler"] == "create_db.lambda_handler"
     assert create["VpcConfig"]["SubnetIds"]  # runs inside the worker VPC
     assert len(create["VpcConfig"]["SecurityGroupIds"]) == 1
+    # Reads the placement table to confirm a live lease behind 409 TENANT_EXISTS.
+    assert "PlacementTable" in json.dumps(create["Environment"]["Variables"]["PLACEMENT_TABLE_NAME"])
 
 
-def test_create_db_security_group_only_reaches_worker_port(template):
-    template.has_resource_properties(
+def test_create_db_can_read_placement_table(stack_json):
+    (fn_logical_id,) = [
+        k for k, r in _resources(stack_json, "AWS::Lambda::Function").items()
+        if r["Properties"].get("FunctionName") == CREATE_DB_FUNCTION_NAME
+    ]
+    role = stack_json["Resources"][fn_logical_id]["Properties"]["Role"]["Fn::GetAtt"][0]
+    statements = [
+        s
+        for p in _resources(stack_json, "AWS::IAM::Policy").values()
+        if {"Ref": role} in p["Properties"]["Roles"]
+        for s in p["Properties"]["PolicyDocument"]["Statement"]
+    ]
+    reads = [s for s in statements if "dynamodb:GetItem" in _actions(s)]
+    assert reads and "PlacementTable" in json.dumps(reads)
+
+
+def test_create_db_security_group_only_reaches_worker_port_and_dynamodb(template):
+    (sg,) = template.find_resources(
         "AWS::EC2::SecurityGroup",
-        {
-            "GroupDescription": Match.string_like_regexp("create_db"),
-            "SecurityGroupEgress": [
-                Match.object_like({"FromPort": 8080, "ToPort": 8080, "IpProtocol": "tcp"})
-            ],
-        },
+        {"Properties": {"GroupDescription": Match.string_like_regexp("create_db")}},
+    ).values()
+    ports = sorted(
+        (rule["IpProtocol"], rule["FromPort"], rule["ToPort"])
+        for rule in sg["Properties"]["SecurityGroupEgress"]
     )
+    assert ports == [("tcp", 443, 443), ("tcp", 8080, 8080)]
 
 
 def test_worker_cluster_inputs_come_from_ssm(stack_json):

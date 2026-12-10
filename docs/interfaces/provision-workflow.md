@@ -19,7 +19,7 @@ the tenants row, so any attempt can run from the start.
 | 0 | `LoadTenant`, `CheckTenant` | Consistent read of the tenants row. No row: fail `TenantNotFound`. `ACTIVE`: succeed (nothing to do). Any other status but `PROVISIONING` (a `DELETING` tenant): succeed and leave it to CP-06 | |
 | 1 | `CreateKey`, `SaveKeyArn` | Creates a symmetric KMS key tagged `mtdb:tenant_id=<id>`, then stores its ARN in `kms_key_arn`, conditional on `PROVISIONING` and no key yet. If the row already has a key (a retry), `UseSavedKey` reuses it | tenants: `kms_key_arn` |
 | 2 | `PickOwner` | Lambda `mtdb-dev-provision-pick-owner`: the live owner (if the placement table shows one), then every running worker task, least loaded first. **Stand-in for CP-07** | |
-| 3 | `CreateDb` | Lambda `mtdb-dev-provision-create-db` (inside the worker VPC): `POST /tenants/{id}` on each candidate until one answers `201` (took the lease, created the `.db`) or `409 TENANT_EXISTS` | worker: lease + `.db` |
+| 3 | `CreateDb` | Lambda `mtdb-dev-provision-create-db` (inside the worker VPC): `POST /tenants/{id}` on each candidate until one answers `201` (took the lease, created the `.db`), or `409 TENANT_EXISTS` **and** the placement table shows that task holding a live lease (consistent read; a lease within 2 s of expiry doesn't count). The worker sends `TENANT_EXISTS` before it checks the lease, so the file alone proves nothing | worker: lease + `.db` |
 | 4 | `MarkActive` | `PROVISIONING` -> `ACTIVE`, conditional on the status and on this run's key | tenants: `status` |
 
 A failed conditional write sends the run back to step 0, which decides again from the row. So a
@@ -34,6 +34,7 @@ and the key stays on the row for the delete workflow.
 | `WorkerUnavailable` (timeout, refused, 5xx) | CreateDb | 3 times, 5 s then 10 s then 20 s |
 | Lambda service errors | both Lambdas | CDK defaults |
 | `NoOwnerAccepted` (every task said `WRONG_OWNER`) | CreateDb | none: rollback |
+| `NoLiveLease` (a task has the `.db` but no live lease, and no other task took the tenant) | CreateDb | none: rollback |
 
 ## Rollback ("clean state")
 
@@ -48,9 +49,12 @@ The tenant is left `PROVISIONING` with no key, so the next create retry starts f
 If the status already moved on (`DELETING`), the key stays on the row and CP-06 deletes it.
 
 Not rolled back: a lease and an empty `.db` already on a worker. The worker has no endpoint to
-drop them. A retry goes back to the same task (live owner first) and gets `409 TENANT_EXISTS`,
-so it still converges. A worker `DELETE /tenants/{id}` (release lease, remove file) would close
-this gap and is also what CP-06 needs.
+drop them. While the lease is live, a retry goes back to the same task (live owner first) and
+accepts its `409 TENANT_EXISTS`. Once the lease has lapsed, the file is stale: `create_db` skips
+that task and places the tenant on another one, or fails with `NoLiveLease` if there is none.
+Two worker changes would close this: re-acquire the lease in `POST /tenants/{id}` when the file
+exists but nobody owns the tenant, and a `DELETE /tenants/{id}` (release lease, remove file),
+which CP-06 needs too.
 
 ## Cross-stack inputs (SSM)
 
