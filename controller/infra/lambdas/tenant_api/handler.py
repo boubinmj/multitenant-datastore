@@ -23,7 +23,7 @@ StartExecution is repaired by the client's retry.
 Environment:
     TENANTS_TABLE_NAME            mtdb-dev-tenants
     PLACEMENT_TABLE_NAME          mtdb-dev-placement
-    PROVISION_STATE_MACHINE_ARN   provision workflow (CP-05; placeholder until then)
+    PROVISION_STATE_MACHINE_ARN   provision workflow (CP-05)
     DELETE_STATE_MACHINE_ARN      delete workflow (CP-06; placeholder until then)
     EDGE_STACK_NAME               EdgeStack; its `ApiId` output names the API for usage plans
 

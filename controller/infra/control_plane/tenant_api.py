@@ -6,11 +6,10 @@ integration. Contract: docs/interfaces/tenant-api.md.
 Its ARN goes to SSM (`TENANT_API_ARN_PARAMETER`) so the edge stack can look it up and pass it to
 `EdgeApi(tenant_api_function=...)` without a CloudFormation export between the two stacks.
 
-The two state machines are PLACEHOLDERS until CP-05 (provision) and CP-06 (delete) replace
-their definitions. They only finish the status change, so the admin flow works end to end:
-    provision: PROVISIONING -> ACTIVE
-    delete:    DELETING -> DELETED
-Both are conditional on the old status, like every other writer of the tenants table.
+The provision state machine runs the CP-05 workflow (control_plane/provision_workflow.py): KMS
+key, owner, .db on the owner, ACTIVE, rollback on failure.
+The delete state machine is still a PLACEHOLDER until CP-06. It only finishes the status change
+(DELETING -> DELETED, conditional on the old status) so the admin flow works end to end.
 The state machine names and input shapes are the contract CP-05/CP-06 keep:
     provision input: {"tenant_id", "quota", "created_at"}
     delete input:    {"tenant_id", "requested_at"}
@@ -28,7 +27,8 @@ from aws_cdk import aws_stepfunctions as sfn
 from aws_cdk import aws_stepfunctions_tasks as tasks
 from constructs import Construct
 
-from control_plane.tenants_table import ACTIVE, DELETED, DELETING, PROVISIONING
+from control_plane.provision_workflow import ProvisionSteps
+from control_plane.tenants_table import DELETED, DELETING
 
 LAMBDA_DIR = Path(__file__).resolve().parent.parent / "lambdas" / "tenant_api"
 
@@ -72,7 +72,7 @@ def _finish_status(
 
 
 class TenantApi(Construct):
-    """The CP-04 Lambda, its placeholder workflows, and the SSM parameter with its ARN."""
+    """The CP-04 Lambda, the workflows it starts, and the SSM parameter with its ARN."""
 
     def __init__(
         self,
@@ -84,15 +84,22 @@ class TenantApi(Construct):
     ) -> None:
         super().__init__(scope, construct_id)
 
+        # CP-05. Same construct id and name as the CP-04 placeholder, so a deploy updates the
+        # state machine in place (a replacement would clash on the fixed name).
+        self.provision_steps = ProvisionSteps(
+            self,
+            "Provision",
+            tenants_table=tenants_table,
+            placement_table=placement_table,
+        )
         self.provision_state_machine = sfn.StateMachine(
             self,
             "ProvisionWorkflow",
             state_machine_name=PROVISION_STATE_MACHINE_NAME,
-            comment="PLACEHOLDER until CP-05: marks the tenant ACTIVE",
-            definition_body=sfn.DefinitionBody.from_chainable(
-                _finish_status(self, "MarkActive", tenants_table, PROVISIONING, ACTIVE)
-            ),
+            comment="CP-05: KMS key, owner, .db on the owner, ACTIVE; rolls back on failure",
+            definition_body=sfn.DefinitionBody.from_chainable(self.provision_steps.definition),
             timeout=Duration.minutes(15),
+            tracing_enabled=True,
         )
         self.delete_state_machine = sfn.StateMachine(
             self,

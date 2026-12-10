@@ -7,8 +7,12 @@ CDK app in `controller/infra` (stack `ControlPlaneStack`, us-east-2).
 - CP-04 tenant API Lambda (`mtdb-dev-tenant-api`): admin routes behind the edge, contract in [docs/interfaces/tenant-api.md](../docs/interfaces/tenant-api.md).
   Code in `infra/lambdas/tenant_api/handler.py`; ARN published to SSM at
   `/mtdb/dev/control-plane/tenant-api-lambda-arn`. Starts the `mtdb-dev-provision-tenant` and
-  `mtdb-dev-delete-tenant` state machines, which are placeholders (they only flip the status)
-  until CP-05 and CP-06.
+  `mtdb-dev-delete-tenant` state machines. The delete one is a placeholder (it only flips the
+  status) until CP-06.
+- CP-05 provision workflow (`mtdb-dev-provision-tenant`): per-tenant KMS key, owner, `.db` on the
+  owner, ACTIVE, rollback on failure. Steps and deploy order in
+  [docs/interfaces/provision-workflow.md](../docs/interfaces/provision-workflow.md).
+  Code in `infra/control_plane/provision_workflow.py` and `infra/lambdas/provision/`.
 
 ```sh
 make controller-test     # synth assertions, no AWS needed
