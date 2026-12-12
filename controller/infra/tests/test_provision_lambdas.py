@@ -1,5 +1,5 @@
-"""CP-05 provision step Lambdas: pick_owner (moto DynamoDB + fake ECS) and create_db (a local
-HTTP server standing in for the worker API)."""
+"""CP-05 provision step Lambda create_db (moto placement table, and a local HTTP server standing
+in for the worker API). PickOwner is the CP-07 assign Lambda: tests/test_placement_lambdas.py."""
 
 import json
 import threading
@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import boto3
 import pytest
-from lambdas.provision import create_db, pick_owner
+from lambdas.provision import create_db
 from moto import mock_aws
 
 import control_plane.placement_table as placement_contract
@@ -17,7 +17,7 @@ PLACEMENT = "mtdb-dev-placement"
 NOW_MS = 1_800_000_000_000
 
 
-@pytest.mark.parametrize("module", [pick_owner, create_db])
+@pytest.mark.parametrize("module", [create_db])
 def test_placement_attribute_names_match_cp03(module):
     assert module.TENANT_KEY == placement_contract.TENANT_KEY
     assert module.OWNER_TASK == placement_contract.OWNER_TASK
@@ -27,49 +27,16 @@ def test_placement_attribute_names_match_cp03(module):
         assert module.EPOCH == placement_contract.EPOCH
 
 
-# ---- pick_owner ---------------------------------------------------------------------------
-
-
-class FakeEcs:
-    """ListTasks / DescribeTasks for one service; `page_size` forces pagination."""
-
-    def __init__(self, ips, page_size=100, stopped=()):
-        self.tasks = {f"arn:aws:ecs:{REGION}:1:task/c/{i}": ip for i, ip in enumerate(ips)}
-        self.stopped = set(stopped)
-        self.page_size = page_size
-
-    def list_tasks(self, cluster, serviceName, desiredStatus, nextToken=None):
-        assert (cluster, serviceName, desiredStatus) == ("workers", "worker-svc", "RUNNING")
-        arns = sorted(self.tasks)
-        start = int(nextToken or 0)
-        page = {"taskArns": arns[start : start + self.page_size]}
-        if start + self.page_size < len(arns):
-            page["nextToken"] = str(start + self.page_size)
-        return page
-
-    def describe_tasks(self, cluster, tasks):
-        out = []
-        for arn in tasks:
-            ip = self.tasks[arn]
-            out.append({
-                "taskArn": arn,
-                "lastStatus": "STOPPED" if ip in self.stopped else "RUNNING",
-                "attachments": [{"type": "ElasticNetworkInterface", "details": [
-                    {"name": "subnetId", "value": "subnet-1"},
-                    {"name": "privateIPv4Address", "value": ip},
-                ]}],
-            })
-        return {"tasks": out}
+# ---- create_db ----------------------------------------------------------------------------
 
 
 @pytest.fixture
 def placement_table(monkeypatch):
-    """moto placement table; both Lambdas read it with NOW_MS as the clock."""
+    """moto placement table; create_db reads it with NOW_MS as the clock."""
     monkeypatch.setenv("AWS_DEFAULT_REGION", REGION)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
     monkeypatch.setenv("PLACEMENT_TABLE_NAME", PLACEMENT)
-    monkeypatch.setattr(pick_owner, "_now_ms", lambda: NOW_MS)
     monkeypatch.setattr(create_db, "_now_ms", lambda: NOW_MS)
     with mock_aws():
         client = boto3.client("dynamodb", region_name=REGION)
@@ -83,90 +50,12 @@ def placement_table(monkeypatch):
         yield client
 
 
-@pytest.fixture
-def placement(monkeypatch, placement_table):
-    monkeypatch.setenv("WORKER_CLUSTER_NAME", "workers")
-    monkeypatch.setenv("WORKER_SERVICE_NAME", "worker-svc")
-    monkeypatch.setenv("WORKER_PORT", "8080")
-    client = placement_table
-
-    def use_ecs(ecs):
-        monkeypatch.setattr(pick_owner, "aws", pick_owner.Aws(dynamodb=client, ecs=ecs))
-
-    yield client, use_ecs
-
-
 def _lease(client, tenant, addr, until_ms, epoch=1):
     client.put_item(TableName=PLACEMENT, Item={
         "tenant_id": {"S": tenant}, "owner_task": {"S": f"task-{addr}"},
         "owner_addr": {"S": addr}, "epoch": {"N": str(epoch)},
         "lease_until": {"N": str(until_ms)},
     })
-
-
-def test_least_loaded_task_first(placement):
-    client, use_ecs = placement
-    use_ecs(FakeEcs(["10.0.0.1", "10.0.0.2", "10.0.0.3"]))
-    _lease(client, "t-one", "10.0.0.1:8080", NOW_MS + 10_000)
-    _lease(client, "t-two", "10.0.0.1:8080", NOW_MS + 10_000)
-    _lease(client, "t-three", "10.0.0.3:8080", NOW_MS + 10_000)
-    _lease(client, "t-old", "10.0.0.2:8080", NOW_MS - 1)  # expired: doesn't count
-
-    out = pick_owner.lambda_handler({"tenant_id": "acme-corp"})
-    assert out == {
-        "candidates": ["10.0.0.2:8080", "10.0.0.3:8080", "10.0.0.1:8080"],
-        "current_owner": None,
-    }
-
-
-def test_live_owner_goes_first(placement):
-    client, use_ecs = placement
-    use_ecs(FakeEcs(["10.0.0.1", "10.0.0.2"]))
-    _lease(client, "acme-corp", "10.0.0.2:8080", NOW_MS + 10_000)
-
-    out = pick_owner.lambda_handler({"tenant_id": "acme-corp"})
-    assert out["current_owner"] == "10.0.0.2:8080"
-    assert out["candidates"] == ["10.0.0.2:8080", "10.0.0.1:8080"]
-
-
-def test_expired_or_released_owner_is_ignored(placement):
-    client, use_ecs = placement
-    use_ecs(FakeEcs(["10.0.0.1"]))
-    _lease(client, "acme-corp", "10.0.0.9:8080", NOW_MS - 1)
-    assert pick_owner.lambda_handler({"tenant_id": "acme-corp"})["current_owner"] is None
-
-    client.put_item(TableName=PLACEMENT, Item={"tenant_id": {"S": "acme-corp"},
-                                               "epoch": {"N": "4"}})  # released
-    assert pick_owner.lambda_handler({"tenant_id": "acme-corp"})["candidates"] == [
-        "10.0.0.1:8080"
-    ]
-
-
-def test_paginates_and_skips_stopped_tasks(placement):
-    _client, use_ecs = placement
-    ips = [f"10.0.0.{i}" for i in range(1, 8)]
-    use_ecs(FakeEcs(ips, page_size=3, stopped={"10.0.0.4"}))
-    out = pick_owner.lambda_handler({"tenant_id": "acme-corp"})
-    assert out["candidates"] == [f"{ip}:8080" for ip in sorted(ips) if ip != "10.0.0.4"]
-
-
-def test_no_tasks_raises_retryable_error(placement):
-    _client, use_ecs = placement
-    use_ecs(FakeEcs([]))
-    with pytest.raises(pick_owner.NoWorkerAvailable):
-        pick_owner.lambda_handler({"tenant_id": "acme-corp"})
-
-
-def test_no_tasks_but_live_owner_still_returns_owner(placement):
-    client, use_ecs = placement
-    use_ecs(FakeEcs([]))
-    _lease(client, "acme-corp", "10.0.0.5:8080", NOW_MS + 10_000)
-    assert pick_owner.lambda_handler({"tenant_id": "acme-corp"})["candidates"] == [
-        "10.0.0.5:8080"
-    ]
-
-
-# ---- create_db ----------------------------------------------------------------------------
 
 
 def _worker(responses):

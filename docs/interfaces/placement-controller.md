@@ -1,0 +1,141 @@
+# Placement controller (CP-07)
+
+Decides which worker task owns each tenant: where a new tenant goes (assign), and which
+tenants move when the tasks are uneven (rebalance). Defined in
+`controller/infra/control_plane/placement_controller.py` (`ControlPlaneStack`), code in
+`controller/infra/lambdas/placement/`.
+
+**Status: PROPOSED.** The rebalance needs two worker endpoints that don't exist yet
+(`drain`, CL-10; `adopt`, CL-06). Until they do, the schedule stays off. Open questions are at
+the end.
+
+## Who writes the placement table
+
+The controller only **chooses**. The workers keep making every lease write (acquire, renew,
+release), with the conditional writes in [placement-table.md](placement-table.md). This
+answers open question 1 there: a worker acquires a tenant only when the control plane tells
+it to (`POST /tenants/{id}` from provisioning, `adopt` from a move), and never on its own.
+Because the epoch goes up on every acquire, each move bumps the epoch by exactly one.
+
+## Load
+
+Load = the number of live leases a running task holds. Every tenant counts the same for now.
+Leases on an address that is not a running ECS task are ignored (failover, CP-08, handles
+those once they expire).
+
+## Assign (new tenants)
+
+| | |
+|---|---|
+| Lambda | `mtdb-dev-placement-assign` (outside the VPC: ECS + DynamoDB) |
+| Called by | the provision workflow's `PickOwner` step ([provision-workflow.md](provision-workflow.md)) |
+| Input | `{"tenant_id"}` |
+| Output | `{"candidates": ["ip:port", ...], "current_owner": "ip:port" \| null, "load": {"ip:port": n}}` |
+| Order | the tenant's live owner (a retried provision goes back to it), then running tasks with the fewest tenants first, ties by address |
+| Error | `NoWorkerAvailable` when there is no running task and no live owner (the workflow retries it) |
+
+This replaces the CP-05 stand-in `pick_owner` (`mtdb-dev-provision-pick-owner`), with the same
+input and output.
+
+## Rebalance
+
+State machine `mtdb-dev-placement-rebalance`:
+
+```
+PlanRebalance ──► HasMoves
+                   ├─ skipped / dry run / no moves ─► NothingToMove
+                   └─ moves ─► MoveEach (Map, one move at a time: MoveTenant) ─► Rebalanced
+```
+
+| Step | Lambda | Where | What it does |
+|---|---|---|---|
+| `PlanRebalance` | `mtdb-dev-placement-plan-rebalance` | outside the VPC | Reads running tasks, live leases and tenant status. Plans moves from the busiest task to the idlest while they differ by `threshold` or more, at most `max_moves`. Only `ACTIVE` tenants move; the others still count as load. Plans nothing if another run is in progress |
+| `MoveTenant` | `mtdb-dev-placement-move-tenant` | inside the worker VPC | The drain handshake below, for one tenant |
+
+Input (all optional):
+
+| Field | Default | Range | Meaning |
+|---|---|---|---|
+| `dry_run` | `false` | | Plan only; the output shows `plan.moves`, `plan.load`, `plan.load_after` |
+| `max_moves` | 3 | 0 to 20 | Moves per run. Each move makes its tenant unavailable for a few seconds |
+| `threshold` | 2 | 2 or more | Smallest gap (busiest minus idlest) worth a move. 2 means a spread of 1 counts as balanced (a move across a gap of 1 would only swap the sides) |
+
+Schedule: EventBridge rule every 10 minutes with `{"dry_run": false}`. It is created
+**disabled**; turn it on with the CDK context value `placementRebalanceEnabled=true` once the
+workers have `drain` and `adopt`. Start by hand with:
+
+```sh
+aws stepfunctions start-execution --region us-east-2 \
+  --state-machine-arn arn:aws:states:us-east-2:<account>:stateMachine:mtdb-dev-placement-rebalance \
+  --input '{"dry_run": true}'
+```
+
+### Drain handshake (one move)
+
+The plan gives `{"tenant_id", "from_addr", "from_task", "from_epoch", "to_addr"}`. With `e` =
+`from_epoch`:
+
+1. `POST http://{from_addr}/tenants/{id}/drain` with `{"epoch": e}` to the **source**.
+2. If it answers `200 {"released": true}`: `POST http://{to_addr}/tenants/{id}/adopt` with
+   `{"from_epoch": e}` to the **target**. It acquires (epoch `e+1`) and restores.
+3. If the target does not adopt, or the drain got no answer: the same `adopt` to the
+   **source**, which takes the tenant back (or keeps it, if it never released).
+
+| Outcome | When | State afterwards |
+|---|---|---|
+| `moved` | drain 200, target adopt 200 | target owns the tenant at `e+1` |
+| `owner_changed` | drain `409 WRONG_OWNER` (source no longer holds `e`), or an adopt `409 WRONG_OWNER` | someone else moved it; nothing done |
+| `drain_refused` | drain answered anything else | source still owns it at `e` |
+| `rolled_back` | target failed, source adopted back | source owns it (`e+1` if it had released, `e` if not) |
+| `orphaned` | nobody adopted (or the source could not be reached to confirm it kept the tenant) | possibly no owner until failover / orphan sweep (CP-08, CP-09). Logged at ERROR |
+
+Each move's outcome is in the run's output under `results`. A move never raises for a worker
+answer, so one bad move doesn't stop the others. Retrying a move is safe: the drain is fenced
+by `e`, so a repeat after a finished move gets `WRONG_OWNER` and does nothing.
+
+Timeouts: drain 60 s (the source's final WAL sync), adopt 120 s (the target's restore). The
+move Lambda's timeout covers drain + adopt + adopt back.
+
+### Worker endpoints needed (CL-10, CL-06)
+
+Not built yet. Both answer in the edge error format (`{"error": {"code", ...}}`).
+
+**`POST /tenants/{id}/drain`**, body `{"epoch": e}` (CL-10)
+
+1. If this task does not hold the tenant's lease at epoch `e`: `409 WRONG_OWNER`.
+2. Stop taking new statements for the tenant (they get `409 WRONG_OWNER`, so the router
+   retries against the new owner).
+3. Take the tenant lock, so the running statement finishes.
+4. Final WAL sync to `gen-{e}` (stop Litestream for the tenant and wait for its shutdown sync,
+   CL-07).
+5. `release(lease)`: the epoch stays `e`.
+6. Answer `200 {"tenant_id", "epoch": e, "released": true}`. Release is the last step, so any
+   other answer means the task still owns the tenant.
+
+**`POST /tenants/{id}/adopt`**, body `{"from_epoch": e}` (CL-06)
+
+1. If this task already holds a live lease on the tenant: answer `200` with that lease (no new
+   acquire). This makes adopt idempotent, which the rollback relies on.
+2. `acquire(tenant, task, addr)`: the epoch becomes `e+1`. Conflict: `409 WRONG_OWNER`.
+3. Restore the database from `gen-{e}` (snapshot + WAL). If this task still has a local file
+   written under `e` (a rollback to the source), it may use that instead.
+4. Start replication to `gen-{e+1}`, then serve.
+5. Answer `200 {"tenant_id", "epoch": e+1, "owner_task", "owner_addr"}`. On a failed restore,
+   release the lease and answer `5xx`, so the controller rolls back.
+
+The tenant is unavailable from step 2 of drain until adopt answers; the router returns
+`503 TENANT_UNAVAILABLE` after its short retry in between.
+
+## Deploy inputs
+
+The same SSM parameters as the provision workflow (`/mtdb/dev/worker-cluster/vpc-id`,
+`private-subnet-id`, `cluster-name`, `service-name`). Deploy order: WorkerClusterStack, then
+ControlPlaneStack.
+
+## Open questions to agree
+
+1. **Endpoint names and bodies** for `drain` and `adopt` above (CL-10 / CL-06 owner).
+2. **Weights.** Every tenant counts as 1. Weight by database size or request rate later?
+3. **Concurrent provisions** can both pick the same least-loaded task (the count only changes
+   once the lease exists). Fine at class scale, and the next rebalance evens it out.
+4. **Schedule.** Every 10 minutes, 3 moves, gap 2: fine for now?

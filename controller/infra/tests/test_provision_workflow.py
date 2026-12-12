@@ -22,9 +22,6 @@ from control_plane.control_plane_stack import ControlPlaneStack
 from control_plane.provision_workflow import (
     CREATE_DB_FUNCTION_NAME,
     KMS_TENANT_TAG,
-    PICK_OWNER_FUNCTION_NAME,
-    WORKER_CLUSTER_NAME_PARAMETER,
-    WORKER_SERVICE_NAME_PARAMETER,
     WORKER_SUBNET_ID_PARAMETER,
     WORKER_VPC_ID_PARAMETER,
 )
@@ -79,14 +76,6 @@ def test_provision_state_machine_keeps_cp04_name_and_logical_id(stack_json):
 
 
 def test_step_lambdas(stack_json):
-    pick = _function(stack_json, PICK_OWNER_FUNCTION_NAME)
-    assert pick["Handler"] == "pick_owner.lambda_handler"
-    assert pick["Runtime"] == "python3.13"
-    assert "VpcConfig" not in pick  # needs the ECS API, which the worker VPC can't reach
-    assert set(pick["Environment"]["Variables"]) == {
-        "PLACEMENT_TABLE_NAME", "WORKER_CLUSTER_NAME", "WORKER_SERVICE_NAME", "WORKER_PORT",
-    }
-
     create = _function(stack_json, CREATE_DB_FUNCTION_NAME)
     assert create["Handler"] == "create_db.lambda_handler"
     assert create["VpcConfig"]["SubnetIds"]  # runs inside the worker VPC
@@ -125,12 +114,7 @@ def test_create_db_security_group_only_reaches_worker_port_and_dynamodb(template
 
 def test_worker_cluster_inputs_come_from_ssm(stack_json):
     defaults = {p.get("Default") for p in stack_json.get("Parameters", {}).values()}
-    for name in (
-        WORKER_VPC_ID_PARAMETER,
-        WORKER_SUBNET_ID_PARAMETER,
-        WORKER_CLUSTER_NAME_PARAMETER,
-        WORKER_SERVICE_NAME_PARAMETER,
-    ):
+    for name in (WORKER_VPC_ID_PARAMETER, WORKER_SUBNET_ID_PARAMETER):
         assert name in defaults
 
 
@@ -151,11 +135,6 @@ def test_state_machine_can_create_tag_and_delete_keys(stack_json):
     assert {"kms:CreateKey", "kms:TagResource", "kms:ScheduleKeyDeletion"} <= actions
     # Never key administration beyond that.
     assert not any(a in actions for a in ("kms:*", "kms:PutKeyPolicy", "kms:DisableKey"))
-
-
-def test_pick_owner_ecs_access_is_scoped_to_worker_cluster(stack_json):
-    (list_tasks,) = [s for s in _statements(stack_json) if "ecs:ListTasks" in _actions(s)]
-    assert "ecs:cluster" in json.dumps(list_tasks["Condition"])
 
 
 # ---- runs in moto's interpreter -----------------------------------------------------------
@@ -188,6 +167,14 @@ def definition(stack_json) -> dict:
     }
     refs = {"AWS::Partition": "aws", "AWS::Region": REGION, **tables}
     return json.loads(_resolve(props["DefinitionString"], refs))
+
+
+def test_pick_owner_invokes_placement_controller_assign(definition):
+    # CP-07 replaced the CP-05 stand-in: PickOwner calls the placement controller's Lambda.
+    function = definition["States"]["PickOwner"]["Parameters"]["FunctionName"]
+    assert ":function:PlacementControllerAssignFunction" in function
+    retried = [r["ErrorEquals"] for r in definition["States"]["PickOwner"]["Retry"]]
+    assert ["NoWorkerAvailable"] in retried  # assign.NoWorkerAvailable
 
 
 def _pass(state, result):

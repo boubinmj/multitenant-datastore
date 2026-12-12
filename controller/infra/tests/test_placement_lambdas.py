@@ -1,0 +1,529 @@
+"""CP-07 placement Lambdas.
+
+- assign and plan_rebalance: moto DynamoDB (placement + tenants tables), a fake ECS and a fake
+  Step Functions client.
+- move_tenant: local HTTP servers standing in for the source and target worker tasks, which
+  play the drain / adopt side of the handshake (docs/interfaces/placement-controller.md).
+"""
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import boto3
+import pytest
+from lambdas.placement import assign, fleet, move_tenant, plan_rebalance
+from moto import mock_aws
+
+import control_plane.placement_table as placement_contract
+import control_plane.tenants_table as tenants_contract
+
+REGION = "us-east-2"
+PLACEMENT = "mtdb-dev-placement"
+TENANTS = "mtdb-dev-tenants"
+NOW_MS = 1_800_000_000_000
+LIVE = NOW_MS + 10_000
+A, B, C = "10.0.0.1:8080", "10.0.0.2:8080", "10.0.0.3:8080"
+
+
+def test_attribute_names_match_cp02_and_cp03():
+    assert fleet.TENANT_KEY == placement_contract.TENANT_KEY == tenants_contract.TENANT_KEY
+    assert fleet.OWNER_TASK == placement_contract.OWNER_TASK
+    assert fleet.EPOCH == placement_contract.EPOCH
+    assert fleet.LEASE_UNTIL == placement_contract.LEASE_UNTIL
+    assert fleet.OWNER_ADDR == placement_contract.OWNER_ADDR
+    assert fleet.STATUS == tenants_contract.STATUS_KEY
+    assert plan_rebalance.ACTIVE == tenants_contract.ACTIVE
+
+
+# ---- fakes and fixtures -------------------------------------------------------------------
+
+
+class FakeEcs:
+    """ListTasks / DescribeTasks for one service; `page_size` forces pagination."""
+
+    def __init__(self, ips, page_size=100, stopped=()):
+        self.tasks = {f"arn:aws:ecs:{REGION}:1:task/c/{i}": ip for i, ip in enumerate(ips)}
+        self.stopped = set(stopped)
+        self.page_size = page_size
+
+    def list_tasks(self, cluster, serviceName, desiredStatus, nextToken=None):
+        assert (cluster, serviceName, desiredStatus) == ("workers", "worker-svc", "RUNNING")
+        arns = sorted(self.tasks)
+        start = int(nextToken or 0)
+        page = {"taskArns": arns[start : start + self.page_size]}
+        if start + self.page_size < len(arns):
+            page["nextToken"] = str(start + self.page_size)
+        return page
+
+    def describe_tasks(self, cluster, tasks):
+        out = []
+        for arn in tasks:
+            ip = self.tasks[arn]
+            out.append({
+                "taskArn": arn,
+                "lastStatus": "STOPPED" if ip in self.stopped else "RUNNING",
+                "attachments": [{"type": "ElasticNetworkInterface", "details": [
+                    {"name": "subnetId", "value": "subnet-1"},
+                    {"name": "privateIPv4Address", "value": ip},
+                ]}],
+            })
+        return {"tasks": out}
+
+
+class FakeSfn:
+    def __init__(self, running=()):
+        self.running = list(running)
+
+    def list_executions(self, stateMachineArn, statusFilter, maxResults):
+        assert statusFilter == "RUNNING"
+        return {"executions": [{"executionArn": arn} for arn in self.running]}
+
+
+@pytest.fixture
+def tables(monkeypatch):
+    monkeypatch.setenv("AWS_DEFAULT_REGION", REGION)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("PLACEMENT_TABLE_NAME", PLACEMENT)
+    monkeypatch.setenv("TENANTS_TABLE_NAME", TENANTS)
+    monkeypatch.setenv("WORKER_CLUSTER_NAME", "workers")
+    monkeypatch.setenv("WORKER_SERVICE_NAME", "worker-svc")
+    monkeypatch.setenv("WORKER_PORT", "8080")
+    monkeypatch.setenv("REBALANCE_STATE_MACHINE_ARN", "arn:aws:states:us-east-2:1:stateMachine:rb")
+    monkeypatch.setattr(fleet, "now_ms", lambda: NOW_MS)
+    with mock_aws():
+        client = boto3.client("dynamodb", region_name=REGION)
+        for name in (PLACEMENT, TENANTS):
+            client.create_table(
+                TableName=name,
+                KeySchema=[{"AttributeName": "tenant_id", "KeyType": "HASH"}],
+                AttributeDefinitions=[{"AttributeName": "tenant_id", "AttributeType": "S"}],
+                BillingMode="PAY_PER_REQUEST",
+            )
+
+        def use(ecs, sfn=None):
+            monkeypatch.setattr(
+                fleet, "aws", fleet.Aws(dynamodb=client, ecs=ecs, stepfunctions=sfn or FakeSfn())
+            )
+
+        yield client, use
+
+
+def _lease(client, tenant, addr, until_ms=LIVE, epoch=1, status="ACTIVE"):
+    client.put_item(TableName=PLACEMENT, Item={
+        "tenant_id": {"S": tenant}, "owner_task": {"S": f"task-{addr}"},
+        "owner_addr": {"S": addr}, "epoch": {"N": str(epoch)},
+        "lease_until": {"N": str(until_ms)},
+    })
+    if status:
+        client.put_item(TableName=TENANTS, Item={
+            "tenant_id": {"S": tenant}, "status": {"S": status},
+        })
+
+
+def _ips(*addrs):
+    return [a.split(":")[0] for a in addrs]
+
+
+# ---- assign -------------------------------------------------------------------------------
+
+
+def test_assign_least_loaded_task_first(tables):
+    client, use = tables
+    use(FakeEcs(_ips(A, B, C)))
+    _lease(client, "t-one", A)
+    _lease(client, "t-two", A)
+    _lease(client, "t-three", C)
+    _lease(client, "t-old", B, until_ms=NOW_MS - 1)  # expired: doesn't count
+
+    out = assign.lambda_handler({"tenant_id": "acme-corp"})
+    assert out == {"candidates": [B, C, A], "current_owner": None, "load": {B: 0, C: 1, A: 2}}
+
+
+def test_assign_live_owner_goes_first(tables):
+    client, use = tables
+    use(FakeEcs(_ips(A, B)))
+    _lease(client, "acme-corp", B)
+
+    out = assign.lambda_handler({"tenant_id": "acme-corp"})
+    assert out["current_owner"] == B
+    assert out["candidates"] == [B, A]
+
+
+def test_assign_ignores_expired_or_released_owner(tables):
+    client, use = tables
+    use(FakeEcs(_ips(A)))
+    _lease(client, "acme-corp", "10.0.0.9:8080", until_ms=NOW_MS - 1)
+    assert assign.lambda_handler({"tenant_id": "acme-corp"})["current_owner"] is None
+
+    client.put_item(TableName=PLACEMENT, Item={"tenant_id": {"S": "acme-corp"},
+                                               "epoch": {"N": "4"}})  # released
+    assert assign.lambda_handler({"tenant_id": "acme-corp"})["candidates"] == [A]
+
+
+def test_assign_paginates_and_skips_stopped_tasks(tables):
+    _client, use = tables
+    ips = [f"10.0.0.{i}" for i in range(1, 8)]
+    use(FakeEcs(ips, page_size=3, stopped={"10.0.0.4"}))
+    out = assign.lambda_handler({"tenant_id": "acme-corp"})
+    assert out["candidates"] == [f"{ip}:8080" for ip in sorted(ips) if ip != "10.0.0.4"]
+
+
+def test_assign_no_tasks_raises_retryable_error(tables):
+    _client, use = tables
+    use(FakeEcs([]))
+    with pytest.raises(assign.NoWorkerAvailable):
+        assign.lambda_handler({"tenant_id": "acme-corp"})
+
+
+def test_assign_no_tasks_but_live_owner_still_returns_owner(tables):
+    client, use = tables
+    use(FakeEcs([]))
+    _lease(client, "acme-corp", "10.0.0.5:8080")
+    assert assign.lambda_handler({"tenant_id": "acme-corp"})["candidates"] == ["10.0.0.5:8080"]
+
+
+def test_assign_error_name_matches_provision_retry():
+    # provision_workflow.py retries PickOwner on this exact error name.
+    assert assign.NoWorkerAvailable.__name__ == "NoWorkerAvailable"
+
+
+# ---- plan_rebalance -----------------------------------------------------------------------
+
+
+def _plan(**options):
+    return plan_rebalance.lambda_handler({"input": options, "execution_id": "me"})
+
+
+def test_plan_moves_from_busiest_to_idlest(tables):
+    client, use = tables
+    use(FakeEcs(_ips(A, B)))
+    for i in range(4):
+        _lease(client, f"t-{i}", A, epoch=7)
+
+    out = _plan()
+    assert out["skipped"] is None
+    assert out["dry_run"] is False
+    assert out["load"] == {A: 4, B: 0}
+    assert out["load_after"] == {A: 2, B: 2}
+    assert out["moves"] == [
+        {"tenant_id": "t-0", "from_addr": A, "from_task": f"task-{A}", "from_epoch": 7,
+         "to_addr": B},
+        {"tenant_id": "t-1", "from_addr": A, "from_task": f"task-{A}", "from_epoch": 7,
+         "to_addr": B},
+    ]
+
+
+def test_plan_only_moves_active_tenants(tables):
+    client, use = tables
+    use(FakeEcs(_ips(A, B)))
+    _lease(client, "t-prov", A, status="PROVISIONING")
+    _lease(client, "t-susp", A, status="SUSPENDED")
+    _lease(client, "t-del", A, status="DELETING")
+    _lease(client, "t-norow", A, status=None)
+    _lease(client, "t-act", A)
+
+    out = _plan()
+    assert [m["tenant_id"] for m in out["moves"]] == ["t-act"]
+    assert out["load"] == {A: 5, B: 0}
+
+
+def test_plan_ignores_leases_on_tasks_that_are_not_running(tables):
+    client, use = tables
+    use(FakeEcs(_ips(A, B), stopped={"10.0.0.2"}))
+    for i in range(4):
+        _lease(client, f"t-{i}", A)
+    _lease(client, "t-dead", "10.0.0.9:8080")  # task gone: CP-08 failover's job
+
+    out = _plan()
+    assert out["moves"] == []  # only one running task
+    assert out["load"] == {A: 4}
+
+
+def test_plan_ignores_expired_leases(tables):
+    client, use = tables
+    use(FakeEcs(_ips(A, B)))
+    for i in range(4):
+        _lease(client, f"t-{i}", A, until_ms=NOW_MS - 1)
+    assert _plan()["moves"] == []
+
+
+def test_plan_respects_max_moves_and_threshold(tables):
+    client, use = tables
+    use(FakeEcs(_ips(A, B)))
+    for i in range(10):
+        _lease(client, f"t-{i:02d}", A)
+    assert len(_plan(max_moves=2)["moves"]) == 2
+    assert _plan(threshold=11)["moves"] == []
+    assert _plan(max_moves=0)["moves"] == []
+
+
+def test_plan_dry_run_still_returns_the_plan(tables):
+    client, use = tables
+    use(FakeEcs(_ips(A, B)))
+    for i in range(4):
+        _lease(client, f"t-{i}", A)
+    out = _plan(dry_run=True)
+    assert out["dry_run"] is True
+    assert len(out["moves"]) == 2
+
+
+def test_plan_skips_while_another_run_is_going(tables):
+    client, use = tables
+    use(FakeEcs(_ips(A, B)), FakeSfn(running=["me", "other"]))
+    for i in range(4):
+        _lease(client, f"t-{i}", A)
+    out = _plan()
+    assert out["skipped"] == "another rebalance run is in progress"
+    assert out["moves"] == []
+
+
+def test_plan_own_run_does_not_count_as_another(tables):
+    client, use = tables
+    use(FakeEcs(_ips(A, B)), FakeSfn(running=["me"]))
+    for i in range(4):
+        _lease(client, f"t-{i}", A)
+    assert len(_plan()["moves"]) == 2
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"max_moves": -1}, {"max_moves": 21}, {"max_moves": "3"}, {"threshold": 1},
+     {"max_moves": True}],
+)
+def test_plan_rejects_bad_options(tables, options):
+    _client, use = tables
+    use(FakeEcs(_ips(A, B)))
+    with pytest.raises(ValueError):
+        _plan(**options)
+
+
+def test_plan_batches_status_reads_over_100_tenants(tables):
+    client, use = tables
+    use(FakeEcs(_ips(A, B)))
+    for i in range(130):
+        _lease(client, f"t-{i:03d}", A)
+    out = _plan(max_moves=20)
+    assert out["load"] == {A: 130, B: 0}
+    assert len(out["moves"]) == 20
+
+
+# ---- move_tenant: the drain handshake -----------------------------------------------------
+
+
+class FakeWorker:
+    """A worker task. `routes`: path -> (status, body) or a callable(body) -> (status, body).
+    Records every call as (path, json body)."""
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.calls = []
+        worker = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                worker.calls.append((self.path, body))
+                route = worker.routes.get(self.path, (404, {"error": {"code": "NOT_FOUND"}}))
+                status, out = route(body) if callable(route) else route
+                data = json.dumps(out).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *_args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addr = f"127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def paths(self):
+        return [path for path, _ in self.calls]
+
+
+@pytest.fixture
+def worker():
+    started = []
+
+    def start(routes):
+        w = FakeWorker(routes)
+        started.append(w)
+        return w
+
+    yield start
+    for w in started:
+        w.server.shutdown()
+        w.server.server_close()
+
+
+def _closed_port() -> str:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    port = server.server_address[1]
+    server.server_close()
+    return f"127.0.0.1:{port}"
+
+
+DRAIN = "/tenants/acme-corp/drain"
+ADOPT = "/tenants/acme-corp/adopt"
+EPOCH = 4
+RELEASED = (200, {"tenant_id": "acme-corp", "epoch": EPOCH, "released": True})
+WRONG = (409, {"error": {"code": "WRONG_OWNER", "message": "no", "request_id": "r"}})
+
+
+def _adopted(epoch):
+    return (200, {"tenant_id": "acme-corp", "epoch": epoch, "owner_task": "t",
+                  "owner_addr": "x:1"})
+
+
+def _move(source, target, epoch=EPOCH):
+    return move_tenant.lambda_handler({
+        "tenant_id": "acme-corp", "from_addr": source, "from_task": "task-src",
+        "from_epoch": epoch, "to_addr": target,
+    })
+
+
+def test_move_drains_then_adopts_with_epoch_plus_one(worker):
+    source = worker({DRAIN: RELEASED})
+    target = worker({ADOPT: _adopted(EPOCH + 1)})
+
+    out = _move(source.addr, target.addr)
+    assert out["outcome"] == move_tenant.MOVED
+    assert out["epoch"] == EPOCH + 1
+    assert source.calls == [(DRAIN, {"epoch": EPOCH})]
+    assert target.calls == [(ADOPT, {"from_epoch": EPOCH})]
+
+
+def test_move_stops_when_source_no_longer_holds_the_epoch(worker):
+    source = worker({DRAIN: WRONG})
+    target = worker({ADOPT: _adopted(EPOCH + 1)})
+
+    out = _move(source.addr, target.addr)
+    assert out["outcome"] == move_tenant.OWNER_CHANGED
+    assert target.calls == []  # never adopted
+
+
+def test_move_leaves_tenant_on_source_when_drain_is_refused(worker):
+    source = worker({DRAIN: (503, {"error": {"code": "PLACEMENT_UNAVAILABLE"}})})
+    target = worker({ADOPT: _adopted(EPOCH + 1)})
+
+    out = _move(source.addr, target.addr)
+    assert out["outcome"] == move_tenant.DRAIN_REFUSED
+    assert "PLACEMENT_UNAVAILABLE" in out["detail"]
+    assert source.paths() == [DRAIN]  # no adopt back: it never released
+    assert target.calls == []
+
+
+def test_move_rolls_back_to_source_when_target_fails(worker):
+    source = worker({DRAIN: RELEASED, ADOPT: _adopted(EPOCH + 1)})
+    target = worker({ADOPT: (500, {"error": {"code": "RESTORE_FAILED"}})})
+
+    out = _move(source.addr, target.addr)
+    assert out["outcome"] == move_tenant.ROLLED_BACK
+    assert out["epoch"] == EPOCH + 1  # the source re-acquired: still a new epoch
+    assert source.calls == [(DRAIN, {"epoch": EPOCH}), (ADOPT, {"from_epoch": EPOCH})]
+    assert "RESTORE_FAILED" in out["detail"]
+
+
+def test_move_rolls_back_when_target_is_unreachable(worker):
+    source = worker({DRAIN: RELEASED, ADOPT: _adopted(EPOCH + 1)})
+    out = _move(source.addr, _closed_port())
+    assert out["outcome"] == move_tenant.ROLLED_BACK
+
+
+def test_drain_without_answer_asks_source_to_adopt_back(worker):
+    # The drain may or may not have released. Adopt is idempotent on the source: if it still
+    # holds the lease it answers with the same epoch.
+    target = worker({ADOPT: _adopted(EPOCH + 1)})
+    out = _move(_closed_port(), target.addr)
+    assert out["outcome"] == move_tenant.ORPHANED  # the source is gone too
+    assert target.calls == []
+
+
+def test_drain_without_answer_then_source_keeps_its_lease(worker, monkeypatch):
+    source = worker({ADOPT: _adopted(EPOCH)})  # still holds epoch 4
+    real_post = move_tenant.post_json
+
+    def drain_times_out(url, body, timeout):
+        if url.endswith("/drain"):
+            raise move_tenant.NoAnswer("timed out")
+        return real_post(url, body, timeout)
+
+    monkeypatch.setattr(move_tenant, "post_json", drain_times_out)
+    target = worker({ADOPT: _adopted(EPOCH + 1)})
+    out = _move(source.addr, target.addr)
+    assert out["outcome"] == move_tenant.ROLLED_BACK
+    assert out["epoch"] == EPOCH
+    assert target.calls == []
+
+
+def test_move_orphaned_when_nobody_adopts(worker):
+    source = worker({DRAIN: RELEASED, ADOPT: (500, {})})
+    target = worker({ADOPT: (500, {})})
+    out = _move(source.addr, target.addr)
+    assert out["outcome"] == move_tenant.ORPHANED
+
+
+def test_someone_else_acquired_after_the_drain(worker):
+    source = worker({DRAIN: RELEASED})
+    target = worker({ADOPT: WRONG})
+    out = _move(source.addr, target.addr)
+    assert out["outcome"] == move_tenant.OWNER_CHANGED
+    assert source.paths() == [DRAIN]
+
+
+def test_unexpected_epoch_from_target_is_still_a_move(worker):
+    source = worker({DRAIN: RELEASED})
+    target = worker({ADOPT: _adopted(EPOCH + 2)})
+    out = _move(source.addr, target.addr)
+    assert out["outcome"] == move_tenant.MOVED
+    assert out["epoch"] == EPOCH + 2
+
+
+def test_repeated_move_after_success_does_nothing(worker):
+    # Step Functions may retry the step after a Lambda service error. The source answers the
+    # second drain with WRONG_OWNER (it no longer holds epoch 4), so nothing moves twice.
+    held = {"epoch": EPOCH}
+
+    def drain(body):
+        if body["epoch"] != held["epoch"]:
+            return WRONG
+        held["epoch"] = None
+        return RELEASED
+
+    source = worker({DRAIN: drain})
+    target = worker({ADOPT: _adopted(EPOCH + 1)})
+    assert _move(source.addr, target.addr)["outcome"] == move_tenant.MOVED
+    assert _move(source.addr, target.addr)["outcome"] == move_tenant.OWNER_CHANGED
+    assert len(target.calls) == 1
+
+
+def test_drain_answer_must_say_released(worker):
+    source = worker({DRAIN: (200, {"released": False})})
+    target = worker({ADOPT: _adopted(EPOCH + 1)})
+    assert _move(source.addr, target.addr)["outcome"] == move_tenant.DRAIN_REFUSED
+    assert target.calls == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"tenant_id": "../etc"},
+        {"tenant_id": None},
+        {"from_addr": "http://10.0.0.1:8080"},
+        {"to_addr": "10.0.0.1:8080/x"},
+        {"to_addr": A},  # same as from_addr
+        {"from_epoch": 0},
+        {"from_epoch": "4"},
+        {"from_epoch": True},
+    ],
+)
+def test_move_rejects_bad_input(change):
+    event = {"tenant_id": "acme-corp", "from_addr": A, "from_task": "t", "from_epoch": 4,
+             "to_addr": B, **change}
+    with pytest.raises(move_tenant.InvalidInput):
+        move_tenant.lambda_handler(event)

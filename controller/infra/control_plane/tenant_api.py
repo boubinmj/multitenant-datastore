@@ -81,6 +81,7 @@ class TenantApi(Construct):
         *,
         tenants_table: dynamodb.ITable,
         placement_table: dynamodb.ITable,
+        assign_function: _lambda.IFunction,
     ) -> None:
         super().__init__(scope, construct_id)
 
@@ -91,6 +92,7 @@ class TenantApi(Construct):
             "Provision",
             tenants_table=tenants_table,
             placement_table=placement_table,
+            assign_function=assign_function,
         )
         self.provision_state_machine = sfn.StateMachine(
             self,

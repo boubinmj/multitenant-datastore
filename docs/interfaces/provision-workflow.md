@@ -18,7 +18,7 @@ the tenants row, so any attempt can run from the start.
 |---|---|---|---|
 | 0 | `LoadTenant`, `CheckTenant` | Consistent read of the tenants row. No row: fail `TenantNotFound`. `ACTIVE`: succeed (nothing to do). Any other status but `PROVISIONING` (a `DELETING` tenant): succeed and leave it to CP-06 | |
 | 1 | `CreateKey`, `SaveKeyArn` | Creates a symmetric KMS key tagged `mtdb:tenant_id=<id>`, then stores its ARN in `kms_key_arn`, conditional on `PROVISIONING` and no key yet. If the row already has a key (a retry), `UseSavedKey` reuses it | tenants: `kms_key_arn` |
-| 2 | `PickOwner` | Lambda `mtdb-dev-provision-pick-owner`: the live owner (if the placement table shows one), then every running worker task, least loaded first. **Stand-in for CP-07** | |
+| 2 | `PickOwner` | Lambda `mtdb-dev-placement-assign` (CP-07 placement controller, [placement-controller.md](placement-controller.md)): the live owner (if the placement table shows one), then every running worker task, least loaded first | |
 | 3 | `CreateDb` | Lambda `mtdb-dev-provision-create-db` (inside the worker VPC): `POST /tenants/{id}` on each candidate until one answers `201` (took the lease, created the `.db`), or `409 TENANT_EXISTS` **and** the placement table shows that task holding a live lease (consistent read; a lease within 2 s of expiry doesn't count). The worker sends `TENANT_EXISTS` before it checks the lease, so the file alone proves nothing | worker: lease + `.db` |
 | 4 | `MarkActive` | `PROVISIONING` -> `ACTIVE`, conditional on the status and on this run's key | tenants: `status` |
 
@@ -71,8 +71,8 @@ Deploy order: WorkerClusterStack (with the parameters), then ControlPlaneStack.
 
 ## Not covered yet
 
-- **Placement policy.** `pick_owner` is the CP-07 "assign" half with the simplest policy. The
-  worker still takes the lease itself (placement-table.md, open question 1).
+- **Placement policy.** Assign is CP-07's ([placement-controller.md](placement-controller.md)).
+  The worker still takes the lease itself on `POST /tenants/{id}`.
 - **Restore / replication (CL-06, CL-07).** The worker creates an empty `.db`; starting
   Litestream for the tenant's `gen-{epoch}` path with its KMS key is CL-07's part. The worker
   task role will need `kms:Encrypt`/`Decrypt`/`GenerateDataKey` on tenant keys then.
