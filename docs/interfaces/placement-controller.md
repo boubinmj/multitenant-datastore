@@ -80,21 +80,28 @@ The plan gives `{"tenant_id", "from_addr", "from_task", "from_epoch", "to_addr"}
    `{"from_epoch": e}` to the **target**. It acquires (epoch `e+1`) and restores.
 3. If the target does not adopt, or the drain got no answer: the same `adopt` to the
    **source**, which takes the tenant back (or keeps it, if it never released).
+4. If the source answers `409 WRONG_OWNER` here, that is **not yet final**. A target whose adopt
+   timed out may still be restoring while holding the lease, and may fail later and release it.
+   So the controller asks the source again every 10 s for up to 180 s. When the window ends, it
+   sends the target one more `adopt` (only if the target was asked in step 2): `200` means the
+   target finished late and owns the tenant (`moved`); anything else is `orphaned`.
 
 | Outcome | When | State afterwards |
 |---|---|---|
 | `moved` | drain 200, target adopt 200 | target owns the tenant at `e+1` |
 | `owner_changed` | drain `409 WRONG_OWNER` (source no longer holds `e`), or an adopt `409 WRONG_OWNER` | someone else moved it; nothing done |
 | `drain_refused` | drain answered anything else | source still owns it at `e` |
-| `rolled_back` | target failed, source adopted back | source owns it (`e+1` if it had released, `e` if not) |
-| `orphaned` | nobody adopted (or the source could not be reached to confirm it kept the tenant) | possibly no owner until failover / orphan sweep (CP-08, CP-09). Logged at ERROR |
+| `moved` (late) | target timed out, then finished restoring; found out by the last adopt to the target | target owns it; `detail` says so |
+| `rolled_back` | target failed, source adopted back (possibly after waiting for the target to release) | source owns it (`e+2` if the target had acquired first, `e+1` if only the source re-acquired, `e` if it never released) |
+| `orphaned` | nobody adopted, also after the rollback wait (or the source could not be reached to confirm it kept the tenant) | possibly no owner until failover / orphan sweep (CP-08, CP-09). Logged at ERROR |
 
 Each move's outcome is in the run's output under `results`. A move never raises for a worker
 answer, so one bad move doesn't stop the others. Retrying a move is safe: the drain is fenced
 by `e`, so a repeat after a finished move gets `WRONG_OWNER` and does nothing.
 
-Timeouts: drain 60 s (the source's final WAL sync), adopt 120 s (the target's restore). The
-move Lambda's timeout covers drain + adopt + adopt back.
+Timeouts: drain 60 s (the source's final WAL sync), adopt 120 s (the target's restore), then
+the rollback wait of up to 180 s. The move Lambda's timeout (about 12 minutes) covers drain +
+adopt + the rollback wait + one last adopt on each task.
 
 ### Worker endpoints needed (CL-10, CL-06)
 
@@ -115,13 +122,18 @@ Not built yet. Both answer in the edge error format (`{"error": {"code", ...}}`)
 **`POST /tenants/{id}/adopt`**, body `{"from_epoch": e}` (CL-06)
 
 1. If this task already holds a live lease on the tenant: answer `200` with that lease (no new
-   acquire). This makes adopt idempotent, which the rollback relies on.
+   acquire). This makes adopt idempotent, which the rollback relies on. While a restore for the
+   tenant is still running on this task, answer `503` (not `200`) and do not start a second
+   restore: the controller asks again after a timeout, and `200` must mean "restored and
+   serving".
 2. `acquire(tenant, task, addr)`: the epoch becomes `e+1`. Conflict: `409 WRONG_OWNER`.
 3. Restore the database from `gen-{e}` (snapshot + WAL). If this task still has a local file
    written under `e` (a rollback to the source), it may use that instead.
 4. Start replication to `gen-{e+1}`, then serve.
 5. Answer `200 {"tenant_id", "epoch": e+1, "owner_task", "owner_addr"}`. On a failed restore,
-   release the lease and answer `5xx`, so the controller rolls back.
+   release the lease and answer `5xx`, so the controller rolls back. A restore that is still
+   running when the controller's call times out keeps the lease until it finishes or fails;
+   either way it must end with the lease served or released, never left held and idle.
 
 The tenant is unavailable from step 2 of drain until adopt answers; the router returns
 `503 TENANT_UNAVAILABLE` after its short retry in between.

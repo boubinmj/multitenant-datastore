@@ -62,6 +62,11 @@ WORKER_PORT = 8080
 # target restores the database before it answers.
 DRAIN_TIMEOUT_SECONDS = 60
 ADOPT_TIMEOUT_SECONDS = 120
+# After a failed or timed-out adopt on the target, keep asking the source to take the tenant
+# back this long (the target may still be restoring and holding the lease), then ask the
+# target once more for its final state.
+ROLLBACK_WINDOW_SECONDS = 180
+ROLLBACK_INTERVAL_SECONDS = 10
 
 
 class PlacementController(Construct):
@@ -165,9 +170,18 @@ class PlacementController(Construct):
             environment={
                 "DRAIN_TIMEOUT_SECONDS": str(DRAIN_TIMEOUT_SECONDS),
                 "ADOPT_TIMEOUT_SECONDS": str(ADOPT_TIMEOUT_SECONDS),
+                "ROLLBACK_WINDOW_SECONDS": str(ROLLBACK_WINDOW_SECONDS),
+                "ROLLBACK_INTERVAL_SECONDS": str(ROLLBACK_INTERVAL_SECONDS),
             },
-            # Drain, adopt on the target, and in the worst case adopt back on the source.
-            timeout=Duration.seconds(DRAIN_TIMEOUT_SECONDS + 2 * ADOPT_TIMEOUT_SECONDS + 30),
+            # Worst case: drain, adopt on the target, the rollback window plus one last adopt
+            # on the source, then one adopt on the target to learn its final state.
+            timeout=Duration.seconds(
+                DRAIN_TIMEOUT_SECONDS
+                + ADOPT_TIMEOUT_SECONDS
+                + ROLLBACK_WINDOW_SECONDS
+                + 2 * ADOPT_TIMEOUT_SECONDS
+                + 30
+            ),
             vpc=vpc,
             vpc_subnets=ec2.SubnetSelection(subnets=[subnet]),
             security_groups=[self.move_security_group],

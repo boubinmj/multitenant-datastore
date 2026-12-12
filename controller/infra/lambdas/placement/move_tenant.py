@@ -18,13 +18,17 @@ of the lease protocol, so the epoch goes up by exactly one per move.
 
 Outcomes (the step never raises for a worker answer, so one bad move doesn't stop the run):
 - `moved`: drained and adopted. `epoch` is the target's new epoch (e+1).
-- `owner_changed`: the source no longer holds epoch e (409 WRONG_OWNER): someone else moved
-  it since the plan. Nothing done.
+- `owner_changed`: the source no longer holds epoch e (409 WRONG_OWNER on the drain), or the
+  target answered the adopt with WRONG_OWNER: someone else moved it. Nothing more done.
 - `drain_refused`: the source answered drain with an error. It still owns the tenant (it only
   releases right before answering 200). Nothing done.
 - `rolled_back`: the target did not adopt, or the drain got no answer; the source adopted the
-  tenant back (adopt is idempotent, so a source that never released keeps its lease).
-- `orphaned`: nobody adopted it. The tenant has no owner until failover / the orphan sweep
+  tenant back (adopt is idempotent, so a source that never released keeps its lease). If the
+  source answers WRONG_OWNER, the target may still be restoring and holding the lease (its
+  adopt timed out), so the source is asked again every ROLLBACK_INTERVAL_SECONDS for up to
+  ROLLBACK_WINDOW_SECONDS. Then the target is asked once more: if it answers 200 it finished
+  late and the outcome is `moved`.
+- `orphaned`: nobody adopted it, also after that wait. The tenant has no owner until failover / the orphan sweep
   (CP-08, CP-09) places it. Logged at ERROR.
 
 Input:  {"tenant_id", "from_addr", "from_task", "from_epoch", "to_addr"}  (one planned move)
@@ -33,6 +37,8 @@ Output: the input plus {"outcome", "epoch", "detail"}
 Environment:
     DRAIN_TIMEOUT_SECONDS   (default 60: the source waits for its final WAL sync)
     ADOPT_TIMEOUT_SECONDS   (default 120: the target restores the database first)
+    ROLLBACK_WINDOW_SECONDS (default 180: how long to keep asking the source to take it back)
+    ROLLBACK_INTERVAL_SECONDS (default 10: pause between those asks)
 """
 
 from __future__ import annotations
@@ -41,6 +47,7 @@ import json
 import logging
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -57,6 +64,15 @@ OWNER_CHANGED = "owner_changed"
 DRAIN_REFUSED = "drain_refused"
 ROLLED_BACK = "rolled_back"
 ORPHANED = "orphaned"
+
+
+# Rollback: how long to keep asking the source to take the tenant back (a timed-out target may
+# still be restoring and holding the lease), and how long to wait between asks.
+ROLLBACK_WINDOW_SECONDS = 180
+ROLLBACK_INTERVAL_SECONDS = 10
+
+_sleep = time.sleep  # tests replace these two
+_monotonic = time.monotonic
 
 
 class InvalidInput(Exception):
@@ -172,13 +188,45 @@ def move(event: dict) -> dict:
             return done(OWNER_CHANGED, detail="another task acquired the tenant after the drain")
         drain_detail = f"adopt on target: {value}"
 
-    # 3. Give it back to the source (a no-op if the source never released).
-    result, value = _adopt(source, tenant_id, epoch, adopt_timeout)
-    if result == "ok":
-        return done(ROLLED_BACK, value, detail=drain_detail)
-    if result == "wrong_owner":
-        return done(OWNER_CHANGED, detail=f"{drain_detail}; another task holds it now")
-    return done(ORPHANED, detail=f"{drain_detail}; adopt back on source: {value}")
+    # 3. Give it back to the source (a no-op if the source never released). WRONG_OWNER here
+    #    does not yet mean someone else owns the tenant: a target that timed out may still be
+    #    restoring and holding the lease, and may yet fail and release it. Keep asking the
+    #    source while that can happen, then ask the target for its final state.
+    return _recover(event, drain_detail, adopt_timeout, done, target_asked=drained)
+
+
+def _recover(
+    event: dict, detail: str, adopt_timeout: float, done, *, target_asked: bool
+) -> dict:
+    tenant_id, source, target = event["tenant_id"], event["from_addr"], event["to_addr"]
+    epoch = event["from_epoch"]
+    window = float(os.environ.get("ROLLBACK_WINDOW_SECONDS", str(ROLLBACK_WINDOW_SECONDS)))
+    interval = float(os.environ.get("ROLLBACK_INTERVAL_SECONDS", str(ROLLBACK_INTERVAL_SECONDS)))
+    deadline = _monotonic() + window
+
+    last = "no attempt"
+    while True:
+        result, value = _adopt(source, tenant_id, epoch, adopt_timeout)
+        if result == "ok":
+            return done(ROLLED_BACK, value, detail=detail)
+        last = value if result == "failed" else "WRONG_OWNER"
+        if _monotonic() + interval >= deadline:
+            break
+        _sleep(interval)
+
+    # The window is over. If the target was asked to adopt, its adopt is idempotent, so asking
+    # again tells us its final state: 200 means it finished restoring and owns the tenant.
+    # (If the drain got no answer the target was never asked: don't start a takeover here.)
+    value = "not asked"
+    if target_asked:
+        result, value = _adopt(target, tenant_id, epoch, adopt_timeout)
+        if result == "ok":
+            return done(MOVED, value, detail=f"{detail}; the target finished adopting late")
+    return done(
+        ORPHANED,
+        detail=f"{detail}; source adopt-back kept failing ({last}) and the target "
+        f"does not own it ({value})",
+    )
 
 
 def lambda_handler(event: dict, _context: Any = None) -> dict:

@@ -98,8 +98,9 @@ def test_move_runs_inside_the_worker_vpc(stack_json):
     assert move["Handler"] == "placement.move_tenant.lambda_handler"
     assert move["VpcConfig"]["SubnetIds"]
     assert len(move["VpcConfig"]["SecurityGroupIds"]) == 1
-    # Long enough for drain (60 s) + adopt (120 s) + adopt back (120 s).
-    assert move["Timeout"] >= 300
+    # Long enough for drain (60 s) + adopt (120 s) + the rollback window (180 s) + a last
+    # adopt on the source (120 s) + one on the target (120 s); the Lambda maximum is 900 s.
+    assert 600 <= move["Timeout"] <= 900
 
 
 def test_move_security_group_only_reaches_worker_port(template):

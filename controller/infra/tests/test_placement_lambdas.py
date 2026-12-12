@@ -368,6 +368,27 @@ def _closed_port() -> str:
     return f"127.0.0.1:{port}"
 
 
+class Clock:
+    """Fake time for the rollback wait: sleeping just moves the clock."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    c = Clock()
+    monkeypatch.setattr(move_tenant, "_monotonic", c.monotonic)
+    monkeypatch.setattr(move_tenant, "_sleep", c.sleep)
+    return c
+
+
 DRAIN = "/tenants/acme-corp/drain"
 ADOPT = "/tenants/acme-corp/adopt"
 EPOCH = 4
@@ -527,3 +548,135 @@ def test_move_rejects_bad_input(change):
              "to_addr": B, **change}
     with pytest.raises(move_tenant.InvalidInput):
         move_tenant.lambda_handler(event)
+
+
+# ---- move_tenant: target times out while still holding the lease --------------------------
+
+
+class World:
+    """In-memory placement of one tenant and two workers, for races the HTTP fakes can't show.
+
+    The source released epoch 4 on drain. The target's adopt acquired the lease (epoch 5) but
+    its restore takes `restore_seconds`; the controller's HTTP call times out first. `outcome`
+    is what the restore does in the end: "ok" (target keeps the lease) or "fail" (it releases).
+    Every call is logged as (time, worker, path).
+    """
+
+    def __init__(self, clock, restore_seconds, outcome):
+        self.clock = clock
+        self.restore_seconds = restore_seconds
+        self.outcome = outcome
+        self.holder = None  # None | "source" | "target"
+        self.epoch = EPOCH
+        self.target_since = None
+        self.calls = []
+
+    def _settle(self):
+        """Apply the target's restore result once its time is up."""
+        if self.holder == "target" and self.target_since is not None:
+            if self.clock.now - self.target_since >= self.restore_seconds:
+                self.target_since = None
+                if self.outcome == "fail":
+                    self.holder = None  # restore failed: lease released, epoch stays
+                # "ok": keeps the lease
+
+    def post(self, url, body, timeout):
+        self._settle()
+        worker = "source" if "10.0.0.1" in url else "target"
+        path = "/" + url.split("/", 3)[3]
+        self.calls.append((self.clock.now, worker, path))
+        if path.endswith("/drain"):
+            self.holder = None  # released; epoch stays 4
+            return 200, {"released": True, "epoch": EPOCH}
+        # adopt
+        if self.holder == worker:
+            return 200, {"epoch": self.epoch}  # idempotent
+        if self.holder is not None:
+            return 409, {"error": {"code": "WRONG_OWNER"}}
+        self.epoch += 1
+        self.holder = worker
+        if worker == "target":
+            self.target_since = self.clock.now
+            if self.restore_seconds > timeout:
+                raise move_tenant.NoAnswer("timed out")
+            self._settle()
+            if self.holder is None:
+                return 500, {"error": {"code": "RESTORE_FAILED"}}
+        return 200, {"epoch": self.epoch}
+
+
+def _move_in(world, monkeypatch):
+    monkeypatch.setattr(move_tenant, "post_json", world.post)
+    return move_tenant.lambda_handler({
+        "tenant_id": "acme-corp", "from_addr": "10.0.0.1:8080", "from_task": "task-src",
+        "from_epoch": EPOCH, "to_addr": "10.0.0.2:8080",
+    })
+
+
+def test_timeout_then_target_releases_after_failed_restore_rolls_back_to_source(
+    clock, monkeypatch
+):
+    # The target took the lease and is still restoring when the 120 s call times out. The first
+    # adopt-back gets WRONG_OWNER; 150 s in, the restore fails and the lease is released.
+    world = World(clock, restore_seconds=150, outcome="fail")
+    out = _move_in(world, monkeypatch)
+
+    assert out["outcome"] == move_tenant.ROLLED_BACK
+    assert world.holder == "source"
+    assert out["epoch"] == world.epoch == EPOCH + 2  # target acquired once, source again
+    source_adopts = [c for c in world.calls if c[1] == "source" and c[2].endswith("/adopt")]
+    assert len(source_adopts) > 1  # WRONG_OWNER did not end the recovery
+    assert not any(w == "target" for _, w, p in world.calls[2:])  # target not probed
+
+
+def test_timeout_then_target_finishes_restore_late_counts_as_moved(clock, monkeypatch):
+    world = World(clock, restore_seconds=150, outcome="ok")
+    out = _move_in(world, monkeypatch)
+
+    assert out["outcome"] == move_tenant.MOVED
+    assert out["epoch"] == EPOCH + 1
+    assert "late" in out["detail"]
+    assert world.holder == "target"
+
+
+def test_restore_outlasting_the_window_is_settled_by_asking_the_target(clock, monkeypatch):
+    # The source never gets the tenant back inside the window; the final adopt on the target
+    # (idempotent: it holds the lease) says who owns it.
+    world = World(clock, restore_seconds=10_000, outcome="fail")
+    out = _move_in(world, monkeypatch)
+    assert out["outcome"] == move_tenant.MOVED
+    assert world.holder == "target"
+
+
+def test_target_wrong_owner_ends_the_move_without_waiting(clock, monkeypatch):
+    def always_wrong(url, body, timeout):
+        if url.endswith("/drain"):
+            return 200, {"released": True}
+        return 409, {"error": {"code": "WRONG_OWNER"}}
+
+    monkeypatch.setattr(move_tenant, "post_json", always_wrong)
+    out = move_tenant.lambda_handler({
+        "tenant_id": "acme-corp", "from_addr": A, "from_task": "t", "from_epoch": EPOCH,
+        "to_addr": B,
+    })
+    # The target's WRONG_OWNER on the first adopt: another task owns it, nothing to wait for.
+    assert out["outcome"] == move_tenant.OWNER_CHANGED
+    assert clock.now == 0
+
+
+def test_rollback_gives_up_after_the_window_when_nobody_owns_it(clock, monkeypatch):
+    def script(url, body, timeout):
+        if url.endswith("/drain"):
+            return 200, {"released": True}
+        if "10.0.0.2" in url:  # target: down
+            raise move_tenant.NoAnswer("refused")
+        return 409, {"error": {"code": "WRONG_OWNER"}}  # source: someone holds it
+
+    monkeypatch.setattr(move_tenant, "post_json", script)
+    out = move_tenant.lambda_handler({
+        "tenant_id": "acme-corp", "from_addr": "10.0.0.1:8080", "from_task": "t",
+        "from_epoch": EPOCH, "to_addr": "10.0.0.2:8080",
+    })
+    assert out["outcome"] == move_tenant.ORPHANED
+    assert "kept failing" in out["detail"]
+    assert 150 <= clock.now <= 190  # waited about the window, not forever
