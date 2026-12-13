@@ -92,12 +92,12 @@ class WorkerService(Construct):
                 resources=[placement_table.table_arn],
             )
         )
-        # Status reads for the ACTIVE guard. UpdateItem is only for the stand-in tenant
-        # registration in POST /tenants/{id}; drop it once the control plane creates tenants.
+        # Status reads for the ACTIVE guard. Read-only: the control plane (CP-04/CP-05)
+        # creates tenant rows and changes their status.
         self.task_role.add_to_policy(
             iam.PolicyStatement(
                 sid="TenantStatus",
-                actions=["dynamodb:GetItem", "dynamodb:UpdateItem"],
+                actions=["dynamodb:GetItem"],
                 resources=[tenants_table.table_arn],
             )
         )

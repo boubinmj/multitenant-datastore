@@ -303,11 +303,11 @@ def health() -> dict:
 def create_tenant(
     tenant_id: str,
     placement: PlacementClient = Depends(get_placement_client),
-    catalog: TenantCatalog = Depends(get_tenant_catalog),
 ) -> dict:
-    """STAND-IN for control-plane provisioning: take ownership, mark ACTIVE, create the file.
+    """Take ownership and create the tenant's file. Called by the control plane's provision
+    workflow (CP-05 create_db), which owns the tenants row and marks it ACTIVE afterwards.
 
-    Once the placement controller assigns owners, this should only create the file.
+    Once the placement controller (CP-07) assigns owners, this should only create the file.
     """
     path = _db_path(tenant_id)
     with _lock_for(tenant_id):
@@ -323,8 +323,6 @@ def create_tenant(
             except LeaseConflict:
                 raise _error(409, "WRONG_OWNER", "another task owns the tenant") from None
             _store_lease(lease)
-
-        catalog.register(tenant_id)
 
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = _open(path, create=True)

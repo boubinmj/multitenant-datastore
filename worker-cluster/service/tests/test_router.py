@@ -74,9 +74,11 @@ def error(resp) -> dict:
 # ---- routing ------------------------------------------------------------------------
 
 
-def test_routes_to_the_real_worker_that_owns_the_tenant(route_client, client, workers, monkeypatch):
+def test_routes_to_the_real_worker_that_owns_the_tenant(
+    route_client, client, provision, workers, monkeypatch
+):
     monkeypatch.setattr(main, "WORKER_ADDR", ADDR_A)
-    client.post("/tenants/acme")  # worker takes the lease and records ADDR_A
+    provision("acme")  # worker takes the lease and records ADDR_A; tenant ends ACTIVE
 
     def via_worker(path, body, headers):
         resp = client.post(path, content=body, headers=headers)
