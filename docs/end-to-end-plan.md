@@ -21,7 +21,7 @@ client --> edge API (Cognito token, authorizer, usage plan)
 | Tenant router + internal ALB (cluster, CL-08) | Built. Looks up each tenant's owner in the placement table and forwards to it. Retries `WRONG_OWNER` itself; clients get `503 TENANT_UNAVAILABLE` instead. |
 | Error format | Router and workers return `{"error": {"code", "message", "request_id"}}`, with `request_id` taken from `X-Request-Id`. |
 | ALB values for the edge | Stack output `EdgeDataPlaneContext` of `WorkerClusterStack`: paste it into `edge/infra/cdk.json` as `dataPlane`. |
-| Tenants table `mtdb-dev-tenants` | **Missing.** The authorizer and `edge_api/tenant_usage.py` read it; nothing on `main` creates it. The worker reads its own temporary table instead. |
+| Tenants table `mtdb-dev-tenants` | Built by the control plane (CP-02), along with `mtdb-dev-placement` (CP-03). The worker cluster imports both by name; its temporary tables are gone. Deploy the worker cluster first (it publishes the SSM parameters the control plane reads), then the control plane. |
 | Creating a tenant's database | **Not reachable.** Only the worker's `POST /tenants/{id}` does it, and nothing outside the VPC can call it. |
 | Tenant data surviving restarts | **No.** Databases live on the worker task's local disk; S3 backup (CL-07) is not merged. |
 

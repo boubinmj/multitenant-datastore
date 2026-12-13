@@ -64,22 +64,6 @@ class TenantCatalog:
         status = item.get(self.config.status_attr)
         return status["S"] if status else None
 
-    def register(self, tenant_id: str) -> str:
-        """Add a new tenant as ACTIVE. Leaves an existing tenant's status unchanged.
-
-        STAND-IN for the control plane's Tenant API, which will own tenant creation. Remove
-        the worker's call to this once that exists.
-        """
-        resp = self._ddb.update_item(
-            TableName=self.config.table_name,
-            Key=self._key(tenant_id),
-            UpdateExpression="SET #status = if_not_exists(#status, :active)",
-            ExpressionAttributeNames={"#status": self.config.status_attr},
-            ExpressionAttributeValues={":active": {"S": ACTIVE}},
-            ReturnValues="ALL_NEW",
-        )
-        return resp["Attributes"][self.config.status_attr]["S"]
-
 
 @functools.cache
 def get_tenant_catalog() -> TenantCatalog:
