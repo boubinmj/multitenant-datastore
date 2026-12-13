@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MTDS Admin Console</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="bar">
+    <div class="brand">MTDS <span>admin console</span></div>
+    <div class="who"><span id="who"></span> <button id="logout" class="link" hidden>Sign out</button></div>
+  </header>
+  <main>
+    <section id="signed-out" class="card center" hidden>
+      <h1>Operator sign-in</h1>
+      <p class="muted">Use an account in the <code>admin</code> group.</p>
+      <button id="login" class="primary">Sign in with Cognito</button>
+    </section>
+
+    <p id="error" class="error" role="alert" hidden></p>
+
+    <section id="app" hidden>
+      <div id="banner" class="banner" hidden></div>
+      <div class="toolbar">
+        <h1>Tenants</h1>
+        <button id="refresh">Refresh</button>
+      </div>
+      <form id="create" class="card create">
+        <label>Tenant ID
+          <input name="tenant_id" required pattern="[a-z0-9][a-z0-9-]{2,39}" placeholder="acme-corp"
+                 title="3-40 chars: lowercase letters, digits, hyphens">
+        </label>
+        <label>Requests / sec
+          <input name="rps" type="number" min="1" max="1000" value="10">
+        </label>
+        <button class="primary" type="submit">Create tenant</button>
+      </form>
+      <div class="card table-wrap">
+        <table>
+          <thead>
+            <tr><th>Tenant</th><th>Status</th><th>Owner task</th><th>Schema</th><th>Lag</th>
+                <th>Rate limit</th><th>Created</th><th></th></tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <p id="empty" class="muted pad" hidden>No tenants yet.</p>
+      </div>
+    </section>
+  </main>
+  <script src="/config.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

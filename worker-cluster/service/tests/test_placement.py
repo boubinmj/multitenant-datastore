@@ -67,6 +67,28 @@ def test_release_frees_tenant_but_keeps_epoch(placement):
     assert again.epoch == lease.epoch + 1
 
 
+def test_acquire_records_owner_address(placement):
+    lease = placement.acquire("acme", "task-a", LEASE_SECONDS, owner_addr="10.0.0.5:8080")
+    assert lease.owner_addr == "10.0.0.5:8080"
+    assert placement.get("acme").owner_addr == "10.0.0.5:8080"
+
+
+def test_takeover_without_address_clears_old_owners(placement, clock):
+    placement.acquire("acme", "task-a", LEASE_SECONDS, owner_addr="10.0.0.5:8080")
+    clock.advance(LEASE_MS + 1)
+    placement.acquire("acme", "task-b", LEASE_SECONDS)
+    # The router must never be sent to task-a's address for task-b's lease.
+    assert placement.get("acme").owner_addr is None
+
+
+def test_renew_keeps_address_and_release_removes_it(placement, ddb):
+    lease = placement.acquire("acme", "task-a", LEASE_SECONDS, owner_addr="10.0.0.5:8080")
+    assert placement.renew(lease, LEASE_SECONDS).owner_addr == "10.0.0.5:8080"
+    placement.release(placement.get("acme"))
+    item = ddb.get_item(TableName="placement", Key={"tenant_id": {"S": "acme"}})["Item"]
+    assert "owner_addr" not in item
+
+
 def test_tenants_are_independent(placement):
     a = placement.acquire("acme", "task-a", LEASE_SECONDS)
     b = placement.acquire("globex", "task-b", LEASE_SECONDS)

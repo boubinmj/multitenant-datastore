@@ -1,0 +1,2 @@
+# Local dev/test deps for the edge layer (the Lambda gets its own copy via `make edge-build`)
+pyjwt[crypto]==2.10.1

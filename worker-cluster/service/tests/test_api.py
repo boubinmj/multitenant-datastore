@@ -1,4 +1,9 @@
-"""API tests. Fixtures (client, placement, catalog, clock, ddb) are in conftest.py."""
+"""API tests. Fixtures (client, provision, set_status, placement, catalog, clock, ddb) are in
+conftest.py.
+
+`provision` does what the control plane does for a new tenant (the tenants row, ending
+ACTIVE). Tests that only need the lease or the file use `client.post` directly.
+"""
 
 from app import main
 
@@ -10,14 +15,14 @@ def run(client, tenant, sql, params=None):
 
 
 def code(resp) -> str:
-    return resp.json()["detail"]["code"]
+    return resp.json()["error"]["code"]
 
 
 # ---- basics ---------------------------------------------------------------------
 
 
-def test_create_write_read(client):
-    created = client.post("/tenants/acme")
+def test_create_write_read(client, provision):
+    created = provision("acme")
     assert created.status_code == 201
     assert created.json()["epoch"] == 1
     assert run(client, "acme", "CREATE TABLE t (id INTEGER, name TEXT)").status_code == 200
@@ -28,9 +33,9 @@ def test_create_write_read(client):
     assert body["rows"] == [[1, "a"]]
 
 
-def test_tenants_are_separate_files(client, tmp_path):
-    client.post("/tenants/a")
-    client.post("/tenants/b")
+def test_tenants_are_separate_files(client, provision, tmp_path):
+    provision("a")
+    provision("b")
     run(client, "a", "CREATE TABLE only_in_a (x)")
     assert run(client, "b", "SELECT * FROM only_in_a").status_code == 400
     assert (tmp_path / "a.db").exists() and (tmp_path / "b.db").exists()
@@ -48,9 +53,50 @@ def test_invalid_tenant_id(client):
     assert run(client, "bad.id", "SELECT 1").status_code == 400
 
 
-def test_multiple_statements_rejected(client):
-    client.post("/tenants/acme")
+def test_multiple_statements_rejected(client, provision):
+    provision("acme")
     assert run(client, "acme", "SELECT 1; SELECT 2").status_code == 400
+
+
+# ---- error format (the edge passes it to clients unchanged) ----------------------------
+
+
+def test_errors_use_edge_format_with_edge_request_id(client):
+    resp = client.post(
+        "/tenants/nobody/execute", json={"sql": "SELECT 1"}, headers={"X-Request-Id": "req-123"}
+    )
+    assert resp.json() == {
+        "error": {
+            "code": "WRONG_OWNER",
+            "message": "this task does not own the tenant",
+            "request_id": "req-123",
+        }
+    }
+
+
+def test_request_id_generated_when_missing(client):
+    error = client.post("/tenants/nobody/execute", json={"sql": "SELECT 1"}).json()["error"]
+    assert error["request_id"]
+
+
+def test_invalid_body_is_400_not_422(client):
+    client.post("/tenants/acme")
+    resp = client.post("/tenants/acme/execute", json={"params": []})
+    assert resp.status_code == 400
+    assert code(resp) == "INVALID_REQUEST"
+    assert "sql" in resp.json()["error"]["message"]
+
+
+def test_unknown_route_is_edge_format_404(client):
+    resp = client.get("/nope")
+    assert resp.status_code == 404
+    assert code(resp) == "NOT_FOUND"
+
+
+def test_lease_records_this_tasks_address(client, placement, monkeypatch):
+    monkeypatch.setattr(main, "WORKER_ADDR", "10.0.0.5:8080")
+    assert client.post("/tenants/acme").json()["owner_addr"] == "10.0.0.5:8080"
+    assert placement.get("acme").owner_addr == "10.0.0.5:8080"
 
 
 # ---- lease + epoch ----------------------------------------------------------------
@@ -86,8 +132,8 @@ def test_expired_lease_is_wrong_owner(client, clock):
     assert code(run(client, "acme", "SELECT 1")) == "WRONG_OWNER"
 
 
-def test_heartbeat_keeps_lease_alive(client, placement, clock):
-    client.post("/tenants/acme")
+def test_heartbeat_keeps_lease_alive(client, provision, placement, clock):
+    provision("acme")
     for _ in range(3):
         clock.advance(LEASE_MS // 2)
         main.renew_all(placement)
@@ -159,8 +205,8 @@ def test_dynamodb_unreachable_with_valid_lease_is_503(client, placement, monkeyp
     assert "acme" in main._leases  # may still own it; keep renewing
 
 
-def test_lease_lost_while_waiting_for_lock(client, monkeypatch):
-    client.post("/tenants/acme")
+def test_lease_lost_while_waiting_for_lock(client, provision, monkeypatch):
+    provision("acme")
     real_lock_for = main._lock_for
 
     class LoseLeaseOnEnter:
@@ -199,25 +245,34 @@ def test_heartbeat_keeps_lease_through_brief_outage(client, placement, clock, mo
 # ---- ACTIVE status ------------------------------------------------------------------
 
 
-def test_suspended_tenant_rejected(client, ddb, catalog):
-    client.post("/tenants/acme")
-    ddb.update_item(
-        TableName=catalog.config.table_name,
-        Key={"tenant_id": {"S": "acme"}},
-        UpdateExpression="SET #s = :s",
-        ExpressionAttributeNames={"#s": "status"},
-        ExpressionAttributeValues={":s": {"S": "SUSPENDED"}},
-    )
+def test_suspended_tenant_rejected(client, provision, set_status):
+    provision("acme")
+    set_status("acme", "SUSPENDED")
     resp = run(client, "acme", "SELECT 1")
     assert resp.status_code == 403
     assert code(resp) == "TENANT_NOT_ACTIVE"
 
 
+def test_provisioning_tenant_rejected(client, set_status):
+    """The file exists and the lease is held, but the control plane hasn't marked it ACTIVE."""
+    set_status("acme", "PROVISIONING")
+    client.post("/tenants/acme")
+    resp = run(client, "acme", "SELECT 1")
+    assert resp.status_code == 403
+    assert code(resp) == "TENANT_NOT_ACTIVE"
+
+
+def test_create_does_not_touch_the_tenants_table(client, catalog):
+    """The control plane owns the tenants rows; the worker only reads them."""
+    assert client.post("/tenants/acme").status_code == 201
+    assert catalog.get_status("acme") is None
+
+
 # ---- mode=rw ----------------------------------------------------------------------
 
 
-def test_missing_file_is_not_recreated(client, tmp_path):
-    client.post("/tenants/acme")
+def test_missing_file_is_not_recreated(client, provision, tmp_path):
+    provision("acme")
     (tmp_path / "acme.db").unlink()
     resp = run(client, "acme", "SELECT 1")
     assert resp.status_code == 404
@@ -228,33 +283,33 @@ def test_missing_file_is_not_recreated(client, tmp_path):
 # ---- authorizer ---------------------------------------------------------------------
 
 
-def test_attach_denied(client, tmp_path):
-    client.post("/tenants/a")
-    client.post("/tenants/b")
+def test_attach_denied(client, provision, tmp_path):
+    provision("a")
+    provision("b")
     resp = run(client, "a", "ATTACH DATABASE ? AS other", [str(tmp_path / "b.db")])
     assert resp.status_code == 400
 
 
-def test_vacuum_into_denied(client, tmp_path):
-    client.post("/tenants/acme")
+def test_vacuum_into_denied(client, provision, tmp_path):
+    provision("acme")
     resp = run(client, "acme", "VACUUM INTO ?", [str(tmp_path / "copy.db")])
     assert resp.status_code == 400
     assert not (tmp_path / "copy.db").exists()
 
 
-def test_load_extension_denied(client):
-    client.post("/tenants/acme")
+def test_load_extension_denied(client, provision):
+    provision("acme")
     assert run(client, "acme", "SELECT load_extension('anything')").status_code == 400
 
 
-def test_risky_pragma_denied(client):
-    client.post("/tenants/acme")
+def test_risky_pragma_denied(client, provision):
+    provision("acme")
     assert run(client, "acme", "PRAGMA journal_mode=DELETE").status_code == 400
     assert run(client, "acme", "PRAGMA writable_schema=ON").status_code == 400
 
 
-def test_introspection_pragma_allowed(client):
-    client.post("/tenants/acme")
+def test_introspection_pragma_allowed(client, provision):
+    provision("acme")
     run(client, "acme", "CREATE TABLE t (id INTEGER)")
     resp = run(client, "acme", "PRAGMA table_info(t)")
     assert resp.status_code == 200
@@ -264,18 +319,18 @@ def test_introspection_pragma_allowed(client):
 # ---- limits -------------------------------------------------------------------------
 
 
-def test_statement_timeout(client, monkeypatch):
+def test_statement_timeout(client, provision, monkeypatch):
     monkeypatch.setattr(main, "STATEMENT_TIMEOUT_SECONDS", 0.05)
-    client.post("/tenants/acme")
+    provision("acme")
     forever = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c"
     resp = run(client, "acme", forever)
     assert resp.status_code == 408
     assert code(resp) == "STATEMENT_TIMEOUT"
 
 
-def test_row_limit(client, monkeypatch):
+def test_row_limit(client, provision, monkeypatch):
     monkeypatch.setattr(main, "MAX_ROWS", 5)
-    client.post("/tenants/acme")
+    provision("acme")
     rows = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT {}) SELECT x FROM c"
     assert run(client, "acme", rows.format(5)).status_code == 200
     resp = run(client, "acme", rows.format(6))
@@ -283,9 +338,9 @@ def test_row_limit(client, monkeypatch):
     assert code(resp) == "ROW_LIMIT"
 
 
-def test_db_size_limit(client, monkeypatch):
+def test_db_size_limit(client, provision, monkeypatch):
     monkeypatch.setattr(main, "MAX_DB_BYTES", 64 * 1024)
-    client.post("/tenants/acme")
+    provision("acme")
     run(client, "acme", "CREATE TABLE blobs (b BLOB)")
     resp = run(client, "acme", "INSERT INTO blobs VALUES (randomblob(200000))")
     assert resp.status_code == 413

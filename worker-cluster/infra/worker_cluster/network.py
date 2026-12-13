@@ -1,11 +1,19 @@
 """CL-01: private network for the worker cluster."""
 
+from aws_cdk import Stack
 from aws_cdk import aws_ec2 as ec2
 from constructs import Construct
+
+# Last /24 of the VPC, well clear of the subnets CDK numbers from the start.
+ALB_SUBNET_CIDR_SUFFIX = "255.0/24"
 
 
 class WorkerNetwork(Construct):
     """VPC with a single private subnet in one AZ and no internet access.
+
+    Everything runs in that one subnet. The only exception is a second, empty subnet in
+    another AZ (CL-08), because an Application Load Balancer must span two AZs. Only the
+    router's internal ALB uses it; it has no endpoints and no tasks.
 
     There is no internet gateway or NAT gateway. Workers reach AWS services only
     through VPC endpoints:
@@ -35,6 +43,23 @@ class WorkerNetwork(Construct):
 
         # Workers and other constructs (CL-02, CL-03) should place resources here.
         self.private_subnets = ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_ISOLATED)
+
+        # CL-08: ALB-only subnet in the second AZ. Isolated like the first: its route table
+        # has only the VPC's local route. Made outside the Vpc's subnet_configuration so the
+        # endpoints above and the worker tasks stay in one AZ.
+        cidr_prefix = cidr.split(".")[:2]
+        self.alb_only_subnet = ec2.Subnet(
+            self,
+            "AlbOnlySubnet",
+            vpc_id=self.vpc.vpc_id,
+            availability_zone=Stack.of(self).availability_zones[1],
+            cidr_block=".".join(cidr_prefix) + "." + ALB_SUBNET_CIDR_SUFFIX,
+            map_public_ip_on_launch=False,
+        )
+        # The ALB (and the edge's VPC link) span both AZs.
+        self.alb_subnets = ec2.SubnetSelection(
+            subnets=[*self.vpc.isolated_subnets, self.alb_only_subnet]
+        )
 
         # Gateway endpoints: add routes to the private subnet's route table.
         self.vpc.add_gateway_endpoint(

@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mtds-client"
+version = "0.1.0"
+description = "Python client for the multi-tenant datastore edge API (ID-09)"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools]
+packages = ["mtds"]

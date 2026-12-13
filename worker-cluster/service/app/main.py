@@ -18,7 +18,11 @@ tenant's lock, so only one statement touches a file at a time. This relies on
 running exactly one server process (uvicorn --workers 1).
 
 Leases: this process remembers the leases it holds, and a background thread renews them.
-The lease protocol is in placement.py.
+The lease protocol is in placement.py. Each lease also records this task's address, so the
+router (router.py) can find the owner.
+
+Errors use the edge format {"error": {code, message, request_id}} (errors.py), because the
+router passes them through to clients unchanged. The router retries WRONG_OWNER itself.
 """
 
 import logging
@@ -36,6 +40,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel
 
+from app.errors import api_error, install_error_handlers
 from app.placement import (
     Lease,
     LeaseConflict,
@@ -44,6 +49,7 @@ from app.placement import (
     get_placement_client,
 )
 from app.replication import ReplicationConfig, Replicator
+from app.task_address import own_address
 from app.tenants import ACTIVE, TenantCatalog, get_tenant_catalog
 
 log = logging.getLogger("worker")
@@ -55,6 +61,10 @@ TENANT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 # Unique per process: ownership is per process, because the locks and files are.
 TASK_ID = os.environ.get("WORKER_TASK_ID") or f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
+# Must match the port uvicorn listens on (Dockerfile CMD).
+WORKER_PORT = int(os.environ.get("WORKER_PORT", "8080"))
+# ip:port the router uses to reach this task; set at startup (task_address.py).
+WORKER_ADDR: str | None = None
 LEASE_SECONDS = 30
 RENEW_INTERVAL_SECONDS = 10
 # Stop serving this long before our own view of lease_until, to allow for clock skew
@@ -71,7 +81,7 @@ PROGRESS_STEPS = 1000
 
 
 def _error(status: int, code: str, message: str) -> HTTPException:
-    return HTTPException(status_code=status, detail={"code": code, "message": message})
+    return api_error(status, code, message)
 
 
 # ---- leases held by this process -------------------------------------------------
@@ -157,6 +167,7 @@ def _heartbeat(placement: PlacementClient, stop: threading.Event) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    global WORKER_ADDR, _replicator
     # Fail at startup, not on the first request, if the tables aren't configured.
     placement = get_placement_client()
     catalog = get_tenant_catalog()
@@ -165,14 +176,14 @@ async def lifespan(_app: FastAPI):
 
         create_local_tables(placement, catalog)
 
-    global _replicator
     replication_config = ReplicationConfig.from_env(DATA_DIR)
     if replication_config is None:
         log.warning("TENANT_BUCKET_NAME not set: tenant databases are NOT replicated to S3")
     else:
         _replicator = Replicator(replication_config, kms_key_for=catalog.kms_key_id)
 
-    log.info("worker task id %s", TASK_ID)
+    WORKER_ADDR = own_address(WORKER_PORT)
+    log.info("worker task id %s at %s", TASK_ID, WORKER_ADDR or "(no address: not routable)")
     stop = threading.Event()
     thread = threading.Thread(
         target=_heartbeat, args=(placement, stop), name="lease-heartbeat", daemon=True
@@ -197,6 +208,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="worker", lifespan=lifespan)
+install_error_handlers(app)
 
 
 # ---- per-tenant locks and files ----------------------------------------------------
@@ -315,11 +327,11 @@ def health() -> dict:
 def create_tenant(
     tenant_id: str,
     placement: PlacementClient = Depends(get_placement_client),
-    catalog: TenantCatalog = Depends(get_tenant_catalog),
 ) -> dict:
-    """STAND-IN for control-plane provisioning: take ownership, mark ACTIVE, create the file.
+    """Take ownership and create the tenant's file. Called by the control plane's provision
+    workflow (CP-05 create_db), which owns the tenants row and marks it ACTIVE afterwards.
 
-    Once the placement controller assigns owners, this should only create the file.
+    Once the placement controller (CP-07) assigns owners, this should only create the file.
     """
     path = _db_path(tenant_id)
     with _lock_for(tenant_id):
@@ -329,12 +341,12 @@ def create_tenant(
         lease = _held_lease(tenant_id)
         if lease is None or not placement.holds(lease):
             try:
-                lease = placement.acquire(tenant_id, TASK_ID, LEASE_SECONDS)
+                lease = placement.acquire(
+                    tenant_id, TASK_ID, LEASE_SECONDS, owner_addr=WORKER_ADDR
+                )
             except LeaseConflict:
                 raise _error(409, "WRONG_OWNER", "another task owns the tenant") from None
             _store_lease(lease)
-
-        catalog.register(tenant_id)
 
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = _open(path, create=True)
@@ -345,7 +357,12 @@ def create_tenant(
 
         if _replicator is not None:
             _replicator.start(lease)
-    return {"tenant_id": tenant_id, "owner_task": TASK_ID, "epoch": lease.epoch}
+    return {
+        "tenant_id": tenant_id,
+        "owner_task": TASK_ID,
+        "owner_addr": lease.owner_addr,
+        "epoch": lease.epoch,
+    }
 
 
 @app.post("/tenants/{tenant_id}/execute")

@@ -1,14 +1,24 @@
 from aws_cdk import CfnOutput, Stack
+from aws_cdk import aws_dynamodb as dynamodb
+from aws_cdk import aws_ssm as ssm
 from constructs import Construct
 
 from worker_cluster.compute import WorkerService
-from worker_cluster.control_plane_standins import ControlPlaneStandins
 from worker_cluster.network import WorkerNetwork
+from worker_cluster.router import LISTENER_PORT, TenantRouter
 from worker_cluster.storage import TenantStorage
+
+# Must match controller/infra/control_plane/{tenants_table,placement_table}.py.
+TENANTS_TABLE_NAME = "mtdb-dev-tenants"
+PLACEMENT_TABLE_NAME = "mtdb-dev-placement"
+
+# Read by the control plane's provision workflow (controller/infra/control_plane/
+# provision_workflow.py, WORKER_*_PARAMETER) at its deploy time.
+SSM_PREFIX = "/mtdb/dev/worker-cluster"
 
 
 class WorkerClusterStack(Stack):
-    """Worker cluster: CL-01 network, CL-02 tenant storage, CL-03 worker service."""
+    """Worker cluster: CL-01 network, CL-02 tenant storage, CL-03 workers, CL-08 router."""
 
     def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -16,16 +26,13 @@ class WorkerClusterStack(Stack):
         self.network = WorkerNetwork(self, "Network")
         self.storage = TenantStorage(self, "Storage")
 
-        # TEMPORARY stand-ins until the control plane creates the real placement and
-        # tenants tables. To switch, import the real tables instead and delete
-        # control_plane_standins.py:
-        #     from aws_cdk import aws_dynamodb as dynamodb
-        #     placement_table = dynamodb.Table.from_table_name(self, "Placement", "<name>")
-        #     tenants_table = dynamodb.Table.from_table_name(self, "Tenants", "<name>")
-        # (use Table.from_table_arn if a table is in another region or account).
-        standins = ControlPlaneStandins(self, "ControlPlaneStandins")
-        placement_table = standins.placement_table
-        tenants_table = standins.tenants_table
+        # The control plane's tables (controller/infra: CP-02 tenants, CP-03 placement).
+        # Imported by their fixed names, so there is no cross-stack reference. The control
+        # plane stack owns them (RETAIN): this stack never creates or deletes them.
+        placement_table = dynamodb.Table.from_table_name(
+            self, "PlacementTable", PLACEMENT_TABLE_NAME
+        )
+        tenants_table = dynamodb.Table.from_table_name(self, "TenantsTable", TENANTS_TABLE_NAME)
 
         self.workers = WorkerService(
             self,
@@ -35,6 +42,33 @@ class WorkerClusterStack(Stack):
             placement_table=placement_table,
             tenants_table=tenants_table,
         )
+
+        self.router = TenantRouter(
+            self,
+            "Router",
+            network=self.network,
+            cluster=self.workers.cluster,
+            image=self.workers.image,
+            placement_table=placement_table,
+        )
+
+        # Paste this output into edge/infra/cdk.json as context "dataPlane" (ID-05).
+        CfnOutput(
+            self,
+            "EdgeDataPlaneContext",
+            description="Value for edge/infra/cdk.json context.dataPlane",
+            value=self.to_json_string(
+                {
+                    "albDns": self.router.alb.load_balancer_dns_name,
+                    "targetArn": self.router.listener.listener_arn,
+                    "vpcId": self.network.vpc.vpc_id,
+                    "subnetIds": [s.subnet_id for s in self.network.alb_subnets.subnets],
+                    "albSecurityGroupId": self.router.alb_security_group.security_group_id,
+                    "port": LISTENER_PORT,
+                }
+            ),
+        )
+        CfnOutput(self, "RouterAlbDns", value=self.router.alb.load_balancer_dns_name)
 
         CfnOutput(self, "VpcId", value=self.network.vpc.vpc_id)
         CfnOutput(
@@ -47,3 +81,18 @@ class WorkerClusterStack(Stack):
         CfnOutput(self, "ServiceName", value=self.workers.service.service_name)
         CfnOutput(self, "PlacementTableName", value=placement_table.table_name)
         CfnOutput(self, "TenantsTableName", value=tenants_table.table_name)
+
+        # For the control plane stack: deploy this stack first, then the control plane.
+        for construct_id, name, value in (
+            ("VpcIdParam", "vpc-id", self.network.vpc.vpc_id),
+            (
+                "PrivateSubnetIdParam",
+                "private-subnet-id",
+                self.network.vpc.isolated_subnets[0].subnet_id,
+            ),
+            ("ClusterNameParam", "cluster-name", self.workers.cluster.cluster_name),
+            ("ServiceNameParam", "service-name", self.workers.service.service_name),
+        ):
+            ssm.StringParameter(
+                self, construct_id, parameter_name=f"{SSM_PREFIX}/{name}", string_value=value
+            )
