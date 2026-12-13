@@ -110,7 +110,8 @@ The key is read once, when a tenant's replicator starts. A key change on the ten
 - **Where a tenant's backup is.** `s3://<TenantBucketName>/tenants/{id}/gen-{epoch}/`, where `epoch` is the epoch of the lease the owner held. Each epoch gets its own prefix, so a tenant's most recent data is in its highest `gen-*`. Litestream's own layout (LTX files) sits under it; read it with `litestream restore`, not by hand.
 - **Losing a tenant stops its uploads.** When this task loses a lease, it sends SIGTERM to that tenant's Litestream at once. A stale owner can only ever write to its own, older `gen-{epoch}`.
 - **Clean shutdown loses nothing; a crash can lose about 1 s.** On SIGTERM the worker waits for the final sync before releasing leases. If the task is killed outright, writes from the last sync interval are lost, and the leases are only freed when they expire (30 s).
-- **Not built yet:** restoring on takeover (a new owner starts empty; see Known limitations), and tagging old generations `generation-state=retired`.
+- **Assignment restores before serving.** `POST /tenants/{id}` is the one call for both a new tenant (CP-05) and a moved one (CP-07 failover). It takes the lease at a new epoch, restores the newest `gen-N` with `N` below that epoch (snapshot + WAL, via `litestream restore`) or creates an empty database if there's none, starts replicating to `gen-{epoch}`, and only then serves. If a backup exists but can't be restored, it releases the lease and answers `503 RESTORE_FAILED`: it never serves an empty database in place of a backup. A restore can take longer than a few seconds, so callers that move existing tenants need a longer HTTP timeout than CP-05's 5 s.
+- **Not built yet:** tagging old generations `generation-state=retired`.
 
 #### Settings
 
@@ -129,7 +130,7 @@ Litestream's retention deletes old files, so the task role has `s3:DeleteObject`
 | Method | Path | Body | Result |
 |---|---|---|---|
 | `GET` | `/health` | | `{"status": "ok", "task_id": "..."}` |
-| `POST` | `/tenants/{id}` | | Called by the control plane's provision workflow (CP-05). Takes the tenant's lease, creates `{id}.db` in WAL mode and starts replicating it. Doesn't write the tenants row: the tenant can't run SQL until the control plane marks it `ACTIVE`. Returns `201` with `owner_task`, `owner_addr` and `epoch` |
+| `POST` | `/tenants/{id}` | | **Assign the tenant to this task** (CP-05 provisioning, CP-07 failover). Takes the lease at a new epoch, restores the newest earlier backup from S3 or creates an empty `{id}.db`, then starts replicating. A leftover local file from an older epoch is discarded. Doesn't write the tenants row: the tenant can't run SQL until the control plane marks it `ACTIVE`. Returns `201` with `owner_task`, `owner_addr`, `epoch` and `restored_from` (the generation restored, or `null`) |
 | `POST` | `/tenants/{id}/execute` | `{"sql": "...", "params": [...] or {...}}` | `{"columns": [...], "rows": [...], "rowcount": n}` |
 
 Errors use the edge format, `{"error": {"code": "WRONG_OWNER", "message": "...", "request_id": "..."}}`. The router passes them through unchanged, except `WRONG_OWNER`, which it retries itself.
@@ -164,9 +165,10 @@ Errors use the edge format, `{"error": {"code": "WRONG_OWNER", "message": "...",
 | 404 | `TENANT_NOT_FOUND` | This task owns the tenant but has no file for it |
 | 408 | `STATEMENT_TIMEOUT` | Statement ran longer than the timeout and was rolled back |
 | 409 | `WRONG_OWNER` | This task doesn't hold the tenant's lease at the current epoch. The router should look up the owner again and retry |
-| 409 | `TENANT_EXISTS` | `POST /tenants/{id}` for a tenant this task already has |
+| 409 | `TENANT_EXISTS` | `POST /tenants/{id}` for a tenant this task already owns and has a file for |
 | 413 | `DB_SIZE_LIMIT` | The write would make the database larger than `MAX_DB_BYTES` |
 | 503 | `PLACEMENT_UNAVAILABLE` | DynamoDB can't be reached, so ownership can't be confirmed. Safe to retry |
+| 503 | `RESTORE_FAILED` | `POST /tenants/{id}`: a backup exists but couldn't be restored. The lease was released; retry here or on another task. The worker log has Litestream's error |
 
 Other rules:
 
@@ -279,7 +281,8 @@ cdk destroy
 
 ### Known limitations
 
-- **Backups exist, but nothing restores them yet.** Litestream copies each tenant to S3, but when a task takes over a tenant it starts with an empty database instead of restoring the previous generation. Until restore-on-acquire exists, a replaced task still means the tenant's data isn't available on the new task, though it's safe in S3.
+- **Nothing reassigns tenants automatically yet.** A task restores a tenant when it's assigned one, but the placement controller (CP-07) that would reassign a dead task's tenants doesn't exist. Until it does, a replaced task's tenants stay unassigned (their data is safe in S3).
+- **The restore command hasn't been run against real S3.** The tests fake `litestream restore`. The flags used (`restore -config <file> -o <output> <db path>`) should be confirmed on v0.5.18 in the first real takeover.
 - **Replication doesn't run locally.** `docker compose` sets no bucket, so replication is off.
 - **Litestream's behavior on SIGTERM isn't fully confirmed.** Its docs say it does a final sync on "a shutdown signal" without naming which signals. Check the logs on the first real shutdown.
 - **No direct access from outside the VPC.** Clients go through the edge API, its VPC link and the router's internal ALB.

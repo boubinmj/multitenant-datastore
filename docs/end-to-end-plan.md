@@ -107,5 +107,6 @@ Worth turning into a script once it passes.
 - If the router task is down or unhealthy, the ALB returns its own HTML 502/503/504, which
   the edge passes through. Clients should treat a non-JSON 5xx as a generic server error.
 - `/v1/batch` returns `501` from the edge: the workers have no batch endpoint yet.
-- The placement table now has an `owner_addr` attribute (the owner's `ip:port`, used by the
-  router). It is part of the lease protocol that control plane still needs to agree.
+- The router reaches a tenant's owner through the placement table's `owner_addr` (the owner's
+  private `ip:port`, from ECS task metadata, written with each lease), not Cloud Map. Agreed
+  with the control plane: `controller/infra/control_plane/placement_table.py` defines it.
