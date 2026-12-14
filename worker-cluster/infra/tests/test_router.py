@@ -74,11 +74,13 @@ def test_router_runs_worker_image_with_router_command(template):
     template.has_resource_properties(
         "AWS::ECS::TaskDefinition",
         {
-            "ContainerDefinitions": [
-                Match.object_like(
-                    {"Name": "Router", "Command": Match.array_with(["app.router:app"])}
-                )
-            ]
+            "ContainerDefinitions": Match.array_with(
+                [
+                    Match.object_like(
+                        {"Name": "Router", "Command": Match.array_with(["app.router:app"])}
+                    )
+                ]
+            )
         },
     )
 

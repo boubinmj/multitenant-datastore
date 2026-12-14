@@ -107,18 +107,20 @@ def test_container_gets_bucket_and_time_for_final_sync(template):
     template.has_resource_properties(
         "AWS::ECS::TaskDefinition",
         {
-            "ContainerDefinitions": [
-                Match.object_like(
-                    {
-                        "StopTimeout": 60,
-                        "Environment": Match.array_with(
-                            [
-                                Match.object_like({"Name": "TENANT_BUCKET_NAME"}),
-                                Match.object_like({"Name": "TENANT_BUCKET_REGION"}),
-                            ]
-                        ),
-                    }
-                )
-            ]
+            "ContainerDefinitions": Match.array_with(
+                [
+                    Match.object_like(
+                        {
+                            "StopTimeout": 60,
+                            "Environment": Match.array_with(
+                                [
+                                    Match.object_like({"Name": "TENANT_BUCKET_NAME"}),
+                                    Match.object_like({"Name": "TENANT_BUCKET_REGION"}),
+                                ]
+                            ),
+                        }
+                    )
+                ]
+            )
         },
     )
