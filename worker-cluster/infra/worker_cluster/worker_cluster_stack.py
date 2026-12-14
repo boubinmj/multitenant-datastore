@@ -3,6 +3,7 @@ from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_ssm as ssm
 from constructs import Construct
 
+from worker_cluster.backup_verifier import BackupVerifier
 from worker_cluster.compute import WorkerService
 from worker_cluster.network import WorkerNetwork
 from worker_cluster.router import LISTENER_PORT, TenantRouter
@@ -50,6 +51,29 @@ class WorkerClusterStack(Stack):
             cluster=self.workers.cluster,
             image=self.workers.image,
             placement_table=placement_table,
+        )
+
+        # CL-13: nightly restore + integrity_check of a sample of tenants.
+        self.backup_verifier = BackupVerifier(
+            self,
+            "BackupVerifier",
+            network=self.network,
+            cluster=self.workers.cluster,
+            image=self.workers.image,
+            bucket=self.storage.bucket,
+        )
+        CfnOutput(
+            self,
+            "RunBackupVerifier",
+            description="Run the nightly backup check now",
+            value=(
+                "aws ecs run-task --launch-type FARGATE"
+                f" --cluster {self.workers.cluster.cluster_name}"
+                f" --task-definition {self.backup_verifier.task_definition.task_definition_arn}"
+                " --network-configuration 'awsvpcConfiguration={subnets=["
+                f"{self.network.vpc.isolated_subnets[0].subnet_id}],securityGroups=["
+                f"{self.backup_verifier.security_group.security_group_id}]}}'"
+            ),
         )
 
         # Paste this output into edge/infra/cdk.json as context "dataPlane" (ID-05).

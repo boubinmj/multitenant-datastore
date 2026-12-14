@@ -22,6 +22,26 @@ API_PORT = 8080
 KMS_TENANT_TAG = "mtdb:tenant_id"
 
 
+def tenant_backup_keys_statement(stack: Stack, actions: list[str]) -> iam.PolicyStatement:
+    """Use of the per-tenant KMS keys (tagged KMS_TENANT_TAG), only through S3 (SSE-KMS)."""
+    return iam.PolicyStatement(
+        sid="TenantBackupKeys",
+        actions=actions,
+        resources=[
+            stack.format_arn(
+                service="kms",
+                resource="key",
+                resource_name="*",
+                arn_format=ArnFormat.SLASH_RESOURCE_NAME,
+            )
+        ],
+        conditions={
+            "Null": {f"aws:ResourceTag/{KMS_TENANT_TAG}": "false"},
+            "StringEquals": {"kms:ViaService": f"s3.{stack.region}.amazonaws.com"},
+        },
+    )
+
+
 class WorkerService(Construct):
     """One Fargate task in the private subnet serving the worker API on port 8080.
 
@@ -104,22 +124,7 @@ class WorkerService(Construct):
         # kms:ViaService keeps the worker from using the keys directly.
         # A LITESTREAM_DEFAULT_KMS_KEY_ID key would need the same tag (or its own grant).
         self.task_role.add_to_policy(
-            iam.PolicyStatement(
-                sid="TenantBackupKeys",
-                actions=["kms:GenerateDataKey", "kms:Decrypt"],
-                resources=[
-                    stack.format_arn(
-                        service="kms",
-                        resource="key",
-                        resource_name="*",
-                        arn_format=ArnFormat.SLASH_RESOURCE_NAME,
-                    )
-                ],
-                conditions={
-                    "Null": {f"aws:ResourceTag/{KMS_TENANT_TAG}": "false"},
-                    "StringEquals": {"kms:ViaService": f"s3.{stack.region}.amazonaws.com"},
-                },
-            )
+            tenant_backup_keys_statement(stack, ["kms:GenerateDataKey", "kms:Decrypt"])
         )
 
         # Lease reads and conditional writes only (service/app/placement.py). Reached

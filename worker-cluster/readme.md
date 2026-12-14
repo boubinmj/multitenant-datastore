@@ -10,6 +10,7 @@ The worker cluster stores each tenant's data in its own SQLite file and runs SQL
 | Control-plane tables | Uses the control plane's `mtdb-dev-placement` and `mtdb-dev-tenants` tables (imported, not created) | [infra/worker_cluster/worker_cluster_stack.py](infra/worker_cluster/worker_cluster_stack.py), [service/app/placement.py](service/app/placement.py), [service/app/tenants.py](service/app/tenants.py) |
 | Query-task guards | Lease + epoch check, ACTIVE check, `mode=rw`, authorizer, timeout/row/size limits | [service/app/main.py](service/app/main.py) |
 | CL-07 | Litestream replication of each owned tenant to `gen-{epoch}`, per-tenant KMS | [service/app/replication.py](service/app/replication.py) |
+| CL-13 | Point-in-time restore command, nightly restore + `integrity_check`, RPO / RTO measurement | [service/app/pitr.py](service/app/pitr.py), [service/app/verify_backups.py](service/app/verify_backups.py), [infra/worker_cluster/backup_verifier.py](infra/worker_cluster/backup_verifier.py), [scripts/rpo_probe.py](scripts/rpo_probe.py) |
 
 ### Layout
 
@@ -123,6 +124,42 @@ The key is read once, when a tenant's replicator starts. A key change on the ten
 | `LITESTREAM_CONFIG_DIR` | `/data/litestream` | Where per-tenant config files are written |
 
 Litestream's retention deletes old files, so the task role has `s3:DeleteObject` on `tenants/*`.
+
+### Backup checks and restores (CL-13)
+
+**Point-in-time restore.** Restores one tenant's backup into a local file and never touches the live tenant. It runs in the worker image, which has `litestream`, using your AWS credentials. Run from the repo root:
+
+```
+make cluster-pitr BUCKET=<TenantBucketName> TENANT=acme LIST=1                  # generations + time spans
+make cluster-pitr BUCKET=<TenantBucketName> TENANT=acme                         # latest -> ./acme-restored.db
+make cluster-pitr BUCKET=<TenantBucketName> TENANT=acme AT=2026-12-14T15:04:05Z  # as of that time (UTC)
+```
+
+With `AT`, it uses the newest generation that had started by then. How far back it can go depends on how much history Litestream keeps in that generation. Asking for an earlier time fails rather than guessing.
+
+**Nightly check.** At 07:00 UTC an EventBridge rule runs a one-off Fargate task in the worker subnet (`python -m app.verify_backups`). For a random sample of 5 tenants (`VERIFY_SAMPLE_SIZE`), plus any listed in `VERIFY_ALWAYS`, it restores the newest generation and runs the full `PRAGMA integrity_check`. Each tenant produces one CloudWatch metrics line (Embedded Metric Format, namespace `mtdb/backups`, no new VPC endpoint needed):
+
+| Metric | Meaning |
+|---|---|
+| `VerifyFailed` | 1 if the restore or `integrity_check` failed. The alarm fires on any |
+| `RestoreSeconds` | Restore time: the restore part of RTO |
+| `DatabaseBytes` | Size of the restored database |
+| `BackupAgeSeconds` | Time since the generation was last uploaded to. High means the tenant is idle or replication stopped |
+
+To run it now, use the command in the stack output `RunBackupVerifier`. Results are in the `verify` log stream; query by `tenant_id` in Logs Insights. The task can only read the bucket and decrypt through S3.
+
+**RPO.** RPO is the time from an acknowledged write to its upload to S3: that's what a crashed worker loses. `make cluster-rpo BUCKET=<TenantBucketName> TENANT=acme` writes 30 rows through the edge API (SDK login in `MTDS_API_URL` / `MTDS_USERNAME` / `MTDS_PASSWORD`) and times each one's upload. Use a tenant nobody else writes to. A clean shutdown loses nothing, because the worker waits for Litestream's final sync.
+
+**RTO.** RTO is the time from losing a task to serving its tenant again: lease expiry (30 s after a crash, 0 after a clean shutdown) + reassignment + restore. Reassignment is manual until CP-07 exists. Measure the restore with the nightly check's `RestoreSeconds` or the worker log (`restoring` → `restored`).
+
+**Measured** (fill in after running; tenant sizes from `DatabaseBytes`):
+
+| What | Result | How | Date |
+|---|---|---|---|
+| RPO p50 / p95 / max | | `make cluster-rpo` | |
+| Restore time, small tenant | | Nightly check `RestoreSeconds` | |
+| Restore time, 100 MiB tenant | | Nightly check `RestoreSeconds` | |
+| RTO after a clean shutdown | | Runbook Test 3: stop to first successful query | |
 
 ### Worker API
 
