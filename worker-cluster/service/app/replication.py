@@ -17,10 +17,10 @@ KMS key for a tenant, first match wins:
     3. none: the bucket's default encryption applies (aws/s3)
 
 Restore (on assignment, before replication starts): restore(tenant, epoch, dest) finds the
-newest generation below `epoch` that exists in S3 and runs `litestream restore` (snapshot +
-WAL) into a temp file next to `dest`, checks it, then moves it into place. Returns that
-generation, or None when the tenant has no backup yet (a new tenant). Reads need no KMS
-setting: S3 decrypts SSE-KMS objects on GetObject.
+newest generation below `epoch` that exists in S3 and runs restore_generation() on it.
+Returns that generation, or None when the tenant has no backup yet (a new tenant).
+restore_generation() and the listing helpers are also used by app.pitr (point-in-time
+restore to a file) and app.verify_backups (nightly restore check).
 """
 
 import json
@@ -61,6 +61,121 @@ def replica_path(tenant_id: str, epoch: int) -> str:
 def db_files(path: Path) -> list[Path]:
     """A SQLite database and its WAL-mode side files."""
     return [path, path.with_name(path.name + "-wal"), path.with_name(path.name + "-shm")]
+
+
+# ---- backups in S3 (shared by the worker, app.pitr and app.verify_backups) ----------------
+
+
+def list_tenants(s3: Any, bucket: str) -> list[str]:
+    """Every tenant with at least one backup object, sorted."""
+    found: list[str] = []
+    pages = s3.get_paginator("list_objects_v2").paginate(
+        Bucket=bucket, Prefix=TENANTS_PREFIX, Delimiter="/"
+    )
+    for page in pages:
+        for common in page.get("CommonPrefixes", []):
+            found.append(common["Prefix"][len(TENANTS_PREFIX):].rstrip("/"))
+    return sorted(found)
+
+
+def list_generations(s3: Any, bucket: str, tenant_id: str) -> list[int]:
+    """The tenant's generations in S3, oldest first. S3 only lists a prefix that has objects
+    under it, so every generation returned has data."""
+    prefix = f"{TENANTS_PREFIX}{tenant_id}/"
+    found: list[int] = []
+    pages = s3.get_paginator("list_objects_v2").paginate(
+        Bucket=bucket, Prefix=prefix, Delimiter="/"
+    )
+    for page in pages:
+        for common in page.get("CommonPrefixes", []):
+            match = _GENERATION.fullmatch(common["Prefix"][len(prefix):])
+            if match:
+                found.append(int(match.group(1)))
+    return sorted(found)
+
+
+def generation_span(s3: Any, bucket: str, tenant_id: str, generation: int) -> tuple[Any, Any]:
+    """(first, last) LastModified of a generation's objects: roughly when it started being
+    written and when it was last uploaded to."""
+    times = []
+    pages = s3.get_paginator("list_objects_v2").paginate(
+        Bucket=bucket, Prefix=f"{replica_path(tenant_id, generation)}/"
+    )
+    for page in pages:
+        times.extend(obj["LastModified"] for obj in page.get("Contents", []))
+    if not times:
+        raise RestoreFailed(f"{replica_path(tenant_id, generation)} has no objects")
+    return min(times), max(times)
+
+
+def restore_generation(
+    *,
+    tenant_id: str,
+    generation: int,
+    dest: Path,
+    bucket: str,
+    region: str | None,
+    config_dir: Path,
+    binary: str = "litestream",
+    timestamp: str | None = None,
+    run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> None:
+    """`litestream restore` of one generation (snapshot + WAL) into `dest`, as of `timestamp`
+    (RFC 3339) if given, else the latest. Writes a temp file next to `dest`, checks it, turns
+    on WAL mode, then moves it into place. Raises RestoreFailed; `dest` is then untouched.
+
+    Reads need no KMS setting: S3 decrypts SSE-KMS objects on GetObject.
+    """
+    tmp = dest.with_name(dest.name + ".restoring")
+    for f in db_files(tmp):
+        f.unlink(missing_ok=True)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config_path = config_dir / f"{tenant_id}.restore.yml"
+    replica: dict = {"type": "s3", "bucket": bucket, "path": replica_path(tenant_id, generation)}
+    if region:
+        replica["region"] = region
+    config_path.write_text(json.dumps({"dbs": [{"path": str(dest), "replica": replica}]}, indent=2))
+    source = f"s3://{bucket}/{replica_path(tenant_id, generation)}"
+    args = [binary, "restore", "-config", str(config_path), "-o", str(tmp)]
+    if timestamp:
+        args += ["-timestamp", timestamp]
+    args.append(str(dest))
+    log.info("restoring %s from %s%s", tenant_id, source, f" as of {timestamp}" if timestamp else "")
+    try:
+        try:
+            result = run(args, capture_output=True, text=True, timeout=RESTORE_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            raise RestoreFailed(
+                f"restoring {source} took over {RESTORE_TIMEOUT_SECONDS}s"
+            ) from None
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()[-500:]
+            raise RestoreFailed(f"litestream restore of {source} failed: {detail}")
+        if not tmp.exists():
+            raise RestoreFailed(f"litestream restore of {source} wrote no database")
+        _check_and_enable_wal(tmp, source)
+        os.replace(tmp, dest)
+    finally:
+        config_path.unlink(missing_ok=True)
+        for f in db_files(tmp):
+            f.unlink(missing_ok=True)
+    log.info("restored %s from %s", tenant_id, source)
+
+
+def _check_and_enable_wal(path: Path, source: str) -> None:
+    try:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True)
+        try:
+            result = conn.execute("PRAGMA quick_check").fetchone()[0]
+            if result != "ok":
+                raise RestoreFailed(f"restored copy of {source} is corrupt: {result}")
+            # Litestream needs WAL mode; closing checkpoints, so `path` stays one file.
+            conn.execute("PRAGMA journal_mode=WAL")
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise RestoreFailed(f"restored copy of {source} can't be opened: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -162,21 +277,9 @@ class Replicator:
         return self._s3_client
 
     def latest_generation(self, tenant_id: str, before_epoch: int) -> int | None:
-        """Newest gen-N in S3 with N < before_epoch, or None if the tenant has no backup.
-
-        S3 only lists a prefix that has objects under it, so every generation found has data.
-        """
-        prefix = f"{TENANTS_PREFIX}{tenant_id}/"
-        found: list[int] = []
-        pages = self._s3.get_paginator("list_objects_v2").paginate(
-            Bucket=self.config.bucket, Prefix=prefix, Delimiter="/"
-        )
-        for page in pages:
-            for common in page.get("CommonPrefixes", []):
-                match = _GENERATION.fullmatch(common["Prefix"][len(prefix):])
-                if match and int(match.group(1)) < before_epoch:
-                    found.append(int(match.group(1)))
-        return max(found, default=None)
+        """Newest gen-N in S3 with N < before_epoch, or None if the tenant has no backup."""
+        generations = list_generations(self._s3, self.config.bucket, tenant_id)
+        return max((g for g in generations if g < before_epoch), default=None)
 
     def restore(self, tenant_id: str, epoch: int, dest: Path) -> int | None:
         """Restore the tenant's newest earlier generation into `dest`.
@@ -187,66 +290,17 @@ class Replicator:
         generation = self.latest_generation(tenant_id, epoch)
         if generation is None:
             return None
-
-        tmp = dest.with_name(dest.name + ".restoring")
-        for f in db_files(tmp):
-            f.unlink(missing_ok=True)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        self.config.config_dir.mkdir(parents=True, exist_ok=True)
-        config_path = self.config.config_dir / f"{tenant_id}.restore.yml"
-        replica: dict = {
-            "type": "s3",
-            "bucket": self.config.bucket,
-            "path": replica_path(tenant_id, generation),
-        }
-        if self.config.region:
-            replica["region"] = self.config.region
-        config_path.write_text(
-            json.dumps({"dbs": [{"path": str(dest), "replica": replica}]}, indent=2)
+        restore_generation(
+            tenant_id=tenant_id,
+            generation=generation,
+            dest=dest,
+            bucket=self.config.bucket,
+            region=self.config.region,
+            config_dir=self.config.config_dir,
+            binary=self.config.binary,
+            run=self._run,
         )
-        source = f"s3://{self.config.bucket}/{replica_path(tenant_id, generation)}"
-        log.info("restoring %s from %s", tenant_id, source)
-        try:
-            try:
-                result = self._run(
-                    [self.config.binary, "restore", "-config", str(config_path),
-                     "-o", str(tmp), str(dest)],
-                    capture_output=True,
-                    text=True,
-                    timeout=RESTORE_TIMEOUT_SECONDS,
-                )
-            except subprocess.TimeoutExpired:
-                raise RestoreFailed(
-                    f"restoring {source} took over {RESTORE_TIMEOUT_SECONDS}s"
-                ) from None
-            if result.returncode != 0:
-                detail = (result.stderr or result.stdout or "").strip()[-500:]
-                raise RestoreFailed(f"litestream restore of {source} failed: {detail}")
-            if not tmp.exists():
-                raise RestoreFailed(f"litestream restore of {source} wrote no database")
-            self._check_and_enable_wal(tmp, source)
-            os.replace(tmp, dest)
-        finally:
-            config_path.unlink(missing_ok=True)
-            for f in db_files(tmp):
-                f.unlink(missing_ok=True)
-        log.info("restored %s from %s", tenant_id, source)
         return generation
-
-    @staticmethod
-    def _check_and_enable_wal(path: Path, source: str) -> None:
-        try:
-            conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True)
-            try:
-                result = conn.execute("PRAGMA quick_check").fetchone()[0]
-                if result != "ok":
-                    raise RestoreFailed(f"restored copy of {source} is corrupt: {result}")
-                # Litestream needs WAL mode; closing checkpoints, so `path` stays one file.
-                conn.execute("PRAGMA journal_mode=WAL")
-            finally:
-                conn.close()
-        except sqlite3.Error as exc:
-            raise RestoreFailed(f"restored copy of {source} can't be opened: {exc}") from exc
 
     # ---- lifecycle --------------------------------------------------------------
 

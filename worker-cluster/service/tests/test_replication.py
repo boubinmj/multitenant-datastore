@@ -1,7 +1,9 @@
 """Replicator tests with a fake process launcher and a fake `litestream restore`: no Litestream
 binary needed. S3 is moto's (the `ddb` fixture in conftest.py starts mock_aws)."""
 
+import datetime
 import json
+import random
 import signal
 import sqlite3
 import subprocess
@@ -9,7 +11,7 @@ import subprocess
 import boto3
 import pytest
 
-from app import main
+from app import main, pitr, verify_backups
 from app.placement import Lease
 from app.replication import ReplicationConfig, Replicator, RestoreFailed, replica_path
 
@@ -445,6 +447,102 @@ def test_owned_tenant_missing_file_restarts_at_new_epoch(replicated_client, s3, 
     assert resp.status_code == 201
     assert (resp.json()["epoch"], resp.json()["restored_from"]) == (2, 1)
     assert replicator.running_epochs() == {"acme": 2}
+
+
+# ---- point-in-time restore (CL-13, app.pitr) ---------------------------------------------
+
+T0 = datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)
+
+
+def test_pick_generation_newest_started_by_then():
+    starts = {1: T0, 2: T0 + datetime.timedelta(hours=1), 3: T0 + datetime.timedelta(hours=2)}
+    assert pitr.pick_generation(starts, None) == 3
+    assert pitr.pick_generation(starts, T0 + datetime.timedelta(minutes=90)) == 2
+    with pytest.raises(RestoreFailed):
+        pitr.pick_generation(starts, T0 - datetime.timedelta(seconds=1))
+
+
+def test_parse_time_needs_a_timezone():
+    assert pitr.parse_time("2026-12-14T15:04:05Z").tzinfo is not None
+    with pytest.raises(ValueError):
+        pitr.parse_time("2026-12-14T15:04:05")
+
+
+def test_pitr_restores_to_a_file_as_of_a_time(s3, restorer, tmp_path):
+    backup(s3, "acme", 1)
+    backup(s3, "acme", 2)
+    at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=1)
+    out = tmp_path / "out.db"
+
+    assert pitr.run_pitr("acme", out, bucket=BUCKET, region=REGION, at=at, s3=s3, run=restorer) == 2
+
+    [args] = restorer.calls
+    assert args[args.index("-timestamp") + 1] == at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert restorer.configs[0]["dbs"][0]["replica"]["path"] == "tenants/acme/gen-2"
+    assert sqlite3.connect(out).execute("SELECT x FROM t").fetchall() == [(7,)]
+
+
+def test_pitr_latest_has_no_timestamp(s3, restorer, tmp_path):
+    backup(s3, "acme", 1)
+    pitr.run_pitr("acme", tmp_path / "out.db", bucket=BUCKET, region=REGION, s3=s3, run=restorer)
+    assert "-timestamp" not in restorer.calls[0]
+
+
+def test_pitr_never_overwrites(s3, restorer, tmp_path):
+    backup(s3, "acme", 1)
+    out = tmp_path / "out.db"
+    out.write_text("keep me")
+    with pytest.raises(RestoreFailed):
+        pitr.run_pitr("acme", out, bucket=BUCKET, region=REGION, s3=s3, run=restorer)
+    assert out.read_text() == "keep me"
+    assert restorer.calls == []
+
+
+def test_pitr_without_backups_fails(s3, restorer, tmp_path):
+    with pytest.raises(RestoreFailed):
+        pitr.run_pitr("nobody", tmp_path / "o.db", bucket=BUCKET, region=REGION, s3=s3, run=restorer)
+
+
+# ---- nightly verification (CL-13, app.verify_backups) ------------------------------------
+
+
+def test_pick_sample_includes_always_and_caps_size():
+    tenants = ["a", "b", "c", "d", "canary"]
+    sample = verify_backups.pick_sample(tenants, 2, ["canary", "gone"], random.Random(1))
+    assert sample[0] == "canary"
+    assert len(sample) == 3 and len(set(sample)) == 3
+
+
+def test_verify_restores_and_checks_each_sampled_tenant(s3, restorer):
+    backup(s3, "a", 1)
+    backup(s3, "b", 3)
+    lines: list[str] = []
+
+    results = verify_backups.verify(
+        bucket=BUCKET, region=REGION, sample_size=5, always=[], s3=s3, run=restorer, out=lines.append
+    )
+
+    assert {r["tenant_id"]: r["generation"] for r in results} == {"a": 1, "b": 3}
+    assert all(r["VerifyFailed"] == 0 and r["integrity_check"] == "ok" for r in results)
+    assert all(r["DatabaseBytes"] > 0 and r["RestoreSeconds"] >= 0 for r in results)
+    record = json.loads(lines[0])
+    metrics = record["_aws"]["CloudWatchMetrics"][0]
+    assert metrics["Namespace"] == "mtdb/backups"
+    assert {m["Name"] for m in metrics["Metrics"]} >= {"RestoreSeconds", "VerifyFailed"}
+    assert json.loads(lines[-1])["failed"] == []
+
+
+def test_verify_reports_a_bad_restore(s3, restorer):
+    backup(s3, "a", 1)
+    restorer.output = "garbage"
+    lines: list[str] = []
+
+    [result] = verify_backups.verify(
+        bucket=BUCKET, region=REGION, sample_size=5, always=[], s3=s3, run=restorer, out=lines.append
+    )
+
+    assert result["VerifyFailed"] == 1 and "error" in result
+    assert json.loads(lines[-1])["failed"] == ["a"]
 
 
 def test_lost_lease_stops_replication(replicated_client, placement, clock):
