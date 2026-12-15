@@ -28,17 +28,30 @@ Outcomes (the step never raises for a worker answer, so one bad move doesn't sto
   adopt timed out), so the source is asked again every ROLLBACK_INTERVAL_SECONDS for up to
   ROLLBACK_WINDOW_SECONDS. Then the target is asked once more: if it answers 200 it finished
   late and the outcome is `moved`.
-- `orphaned`: nobody adopted it, also after that wait. The tenant has no owner until failover / the orphan sweep
-  (CP-08, CP-09) places it. Logged at ERROR.
+- `adopt_pending`: after that wait a restore is still running (the target, or the source on
+  its adopt-back, answered 503). Not final: the restore may still succeed or fail and release
+  the lease. The workflow waits and calls this Lambda again with this output (reconcile, below)
+  until the move settles or RECONCILE_MAX_ATTEMPTS is used up (then logged at ERROR).
+- `orphaned`: nobody adopted it, also after that wait, and no restore is running. The tenant
+  has no owner until failover / the orphan sweep (CP-08, CP-09) places it. Logged at ERROR.
 
-Input:  {"tenant_id", "from_addr", "from_task", "from_epoch", "to_addr"}  (one planned move)
-Output: the input plus {"outcome", "epoch", "detail"}
+Reconcile (input has "outcome": "adopt_pending"): ask the source to take the tenant back first,
+so a target that released after a failed restore is never asked to restore again. 200 means
+`rolled_back`. If the source answers WRONG_OWNER, ask the target (if it was asked to adopt):
+200 means `moved`, 409 WRONG_OWNER means a third task owns it (`owner_changed`). A 503 from
+either, or no answer, keeps it `adopt_pending`.
+
+Input:  {"tenant_id", "from_addr", "from_task", "from_epoch", "to_addr"}  (one planned move),
+        or an earlier `adopt_pending` output
+Output: the input plus {"outcome", "epoch", "detail", "target_asked", "reconcile_attempts",
+        "reconcile_more"}. `reconcile_more` is true only for `adopt_pending` with attempts left.
 
 Environment:
     DRAIN_TIMEOUT_SECONDS   (default 60: the source waits for its final WAL sync)
     ADOPT_TIMEOUT_SECONDS   (default 120: the target restores the database first)
     ROLLBACK_WINDOW_SECONDS (default 180: how long to keep asking the source to take it back)
     ROLLBACK_INTERVAL_SECONDS (default 10: pause between those asks)
+    RECONCILE_MAX_ATTEMPTS  (default 20: reconcile calls for an `adopt_pending` move)
 """
 
 from __future__ import annotations
@@ -63,6 +76,7 @@ MOVED = "moved"
 OWNER_CHANGED = "owner_changed"
 DRAIN_REFUSED = "drain_refused"
 ROLLED_BACK = "rolled_back"
+ADOPT_PENDING = "adopt_pending"
 ORPHANED = "orphaned"
 
 
@@ -70,6 +84,8 @@ ORPHANED = "orphaned"
 # still be restoring and holding the lease), and how long to wait between asks.
 ROLLBACK_WINDOW_SECONDS = 180
 ROLLBACK_INTERVAL_SECONDS = 10
+# An adopt_pending move is reconciled up to this many times (the workflow waits between calls).
+RECONCILE_MAX_ATTEMPTS = 20
 
 _sleep = time.sleep  # tests replace these two
 _monotonic = time.monotonic
@@ -132,7 +148,11 @@ def _check(event: dict) -> None:
 
 
 def _adopt(addr: str, tenant_id: str, from_epoch: int, timeout: float) -> tuple[str, Any]:
-    """('ok', epoch) | ('wrong_owner', None) | ('failed', reason)."""
+    """('ok', epoch) | ('wrong_owner', None) | ('restoring', reason) | ('failed', reason).
+
+    503 is the worker contract's answer to a repeat adopt while this task's restore of the
+    tenant is still running: it holds the lease, but is not serving yet.
+    """
     try:
         status, body = post_json(
             f"http://{addr}/tenants/{tenant_id}/adopt", {"from_epoch": from_epoch}, timeout
@@ -143,7 +163,26 @@ def _adopt(addr: str, tenant_id: str, from_epoch: int, timeout: float) -> tuple[
         return "ok", body["epoch"]
     if status == 409 and error_code(body) == "WRONG_OWNER":
         return "wrong_owner", None
+    if status == 503:
+        return "restoring", f"HTTP 503 {error_code(body) or ''}".strip()
     return "failed", f"HTTP {status} {error_code(body) or ''}".strip()
+
+
+def _finisher(event: dict, *, target_asked: bool, attempts: int = 0):
+    """`done(outcome, epoch, detail)` builds the step output and logs it."""
+    max_attempts = int(os.environ.get("RECONCILE_MAX_ATTEMPTS", str(RECONCILE_MAX_ATTEMPTS)))
+
+    def done(outcome: str, new_epoch: int | None = None, detail: str = "") -> dict:
+        more = outcome == ADOPT_PENDING and attempts < max_attempts
+        out = {**event, "outcome": outcome, "epoch": new_epoch, "detail": detail,
+               "target_asked": target_asked, "reconcile_attempts": attempts,
+               "reconcile_more": more}
+        stuck = outcome == ORPHANED or (outcome == ADOPT_PENDING and not more)
+        log = logger.error if stuck else logger.info
+        log(json.dumps(out))
+        return out
+
+    return done
 
 
 def move(event: dict) -> dict:
@@ -152,12 +191,7 @@ def move(event: dict) -> dict:
     epoch = event["from_epoch"]
     drain_timeout = float(os.environ.get("DRAIN_TIMEOUT_SECONDS", "60"))
     adopt_timeout = float(os.environ.get("ADOPT_TIMEOUT_SECONDS", "120"))
-
-    def done(outcome: str, new_epoch: int | None = None, detail: str = "") -> dict:
-        out = {**event, "outcome": outcome, "epoch": new_epoch, "detail": detail}
-        log = logger.error if outcome == ORPHANED else logger.info
-        log(json.dumps(out))
-        return out
+    done = _finisher(event, target_asked=False)
 
     # 1. Drain the source. It answers 200 only after it has released the lease.
     drained = False
@@ -177,6 +211,7 @@ def move(event: dict) -> dict:
 
     # 2. Adopt on the target: it acquires (epoch + 1) and restores.
     if drained:
+        done = _finisher(event, target_asked=True)
         result, value = _adopt(target, tenant_id, epoch, adopt_timeout)
         if result == "ok":
             if value != epoch + 1:
@@ -204,12 +239,13 @@ def _recover(
     interval = float(os.environ.get("ROLLBACK_INTERVAL_SECONDS", str(ROLLBACK_INTERVAL_SECONDS)))
     deadline = _monotonic() + window
 
-    last = "no attempt"
+    last, source_restoring = "no attempt", False
     while True:
         result, value = _adopt(source, tenant_id, epoch, adopt_timeout)
         if result == "ok":
             return done(ROLLED_BACK, value, detail=detail)
-        last = value if result == "failed" else "WRONG_OWNER"
+        last = "WRONG_OWNER" if result == "wrong_owner" else value
+        source_restoring = result == "restoring"
         if _monotonic() + interval >= deadline:
             break
         _sleep(interval)
@@ -217,11 +253,21 @@ def _recover(
     # The window is over. If the target was asked to adopt, its adopt is idempotent, so asking
     # again tells us its final state: 200 means it finished restoring and owns the tenant.
     # (If the drain got no answer the target was never asked: don't start a takeover here.)
-    value = "not asked"
+    value, target_restoring = "not asked", False
     if target_asked:
         result, value = _adopt(target, tenant_id, epoch, adopt_timeout)
         if result == "ok":
             return done(MOVED, value, detail=f"{detail}; the target finished adopting late")
+        target_restoring = result == "restoring"
+    if target_restoring or source_restoring:
+        # A restore is still running and holds the lease. It may yet succeed (moved) or fail
+        # and release the lease (then the source must take the tenant back): don't call it
+        # orphaned. The workflow reconciles later.
+        who = "target" if target_restoring else "source"
+        return done(
+            ADOPT_PENDING,
+            detail=f"{detail}; the {who} is still restoring after the rollback window",
+        )
     return done(
         ORPHANED,
         detail=f"{detail}; source adopt-back kept failing ({last}) and the target "
@@ -229,5 +275,45 @@ def _recover(
     )
 
 
+def reconcile(event: dict) -> dict:
+    """Settle an `adopt_pending` move: source first, then the target. Never waits itself."""
+    _check(event)
+    tenant_id, source, target = event["tenant_id"], event["from_addr"], event["to_addr"]
+    epoch = event["from_epoch"]
+    adopt_timeout = float(os.environ.get("ADOPT_TIMEOUT_SECONDS", "120"))
+    attempts = event.get("reconcile_attempts", 0)
+    if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 0:
+        raise InvalidInput(f"invalid reconcile_attempts: {attempts!r}")
+    target_asked = event.get("target_asked") is True
+    move_input = {k: v for k, v in event.items() if k not in _OUTPUT_KEYS}
+    done = _finisher(move_input, target_asked=target_asked, attempts=attempts + 1)
+    # Keep the move's own detail; drop what an earlier reconcile call appended.
+    detail = str(event.get("detail") or "").split("; reconcile", 1)[0]
+
+    # 1. The source. If the restore failed and released the lease, the source takes it back
+    #    here. Asking the source first means a released target is never asked to restore again.
+    result, value = _adopt(source, tenant_id, epoch, adopt_timeout)
+    if result == "ok":
+        return done(ROLLED_BACK, value, detail=f"{detail}; reconciled: the source took it back")
+    if result != "wrong_owner":
+        return done(ADOPT_PENDING, detail=f"{detail}; reconcile: source {value}")
+
+    # 2. Someone holds the lease: the target, finished or still restoring, or a third task.
+    if not target_asked:
+        return done(ADOPT_PENDING, detail=f"{detail}; reconcile: source WRONG_OWNER")
+    result, value = _adopt(target, tenant_id, epoch, adopt_timeout)
+    if result == "ok":
+        return done(MOVED, value, detail=f"{detail}; reconciled: the target is serving")
+    if result == "wrong_owner":
+        return done(OWNER_CHANGED, detail=f"{detail}; reconciled: another task owns it")
+    return done(ADOPT_PENDING, detail=f"{detail}; reconcile: target {value}")
+
+
+_OUTPUT_KEYS = ("outcome", "epoch", "detail", "target_asked", "reconcile_attempts",
+                "reconcile_more")
+
+
 def lambda_handler(event: dict, _context: Any = None) -> dict:
+    if event.get("outcome") == ADOPT_PENDING:
+        return reconcile(event)
     return move(event)

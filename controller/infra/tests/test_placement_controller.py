@@ -218,10 +218,45 @@ def _patched(definition, plan):
     processor["States"]["MoveTenant"] = {
         "Type": "Pass",
         "Parameters": {"tenant_id.$": "$.tenant_id", "to_addr.$": "$.to_addr",
-                       "outcome": "moved"},
-        "End": True,
+                       "outcome": "moved", "reconcile_more": False},
+        "Next": processor["States"]["MoveTenant"]["Next"],
     }
     return d
+
+
+def test_pending_move_is_reconciled_until_it_settles(definition):
+    processor = definition["States"]["MoveEach"]["ItemProcessor"]["States"]
+    assert processor["MoveTenant"]["Next"] == "MoveSettled"
+    (rule,) = processor["MoveSettled"]["Choices"]
+    assert rule == {"Variable": "$.reconcile_more", "BooleanEquals": True,
+                    "Next": "WaitToReconcile"}
+    assert processor["MoveSettled"]["Default"] == "MoveDone"
+    assert processor["WaitToReconcile"]["Seconds"] == 30
+    assert processor["WaitToReconcile"]["Next"] == "ReconcileMove"
+    assert processor["ReconcileMove"]["Next"] == "MoveSettled"
+    assert (processor["ReconcileMove"]["Parameters"]["FunctionName"]
+            == processor["MoveTenant"]["Parameters"]["FunctionName"])
+
+
+def test_run_reconciles_a_pending_move(sfn, definition):
+    d = _patched(definition, _plan(MOVES[:1]))
+    processor = d["States"]["MoveEach"]["ItemProcessor"]["States"]
+    processor["MoveTenant"]["Parameters"].update(
+        {"outcome": "adopt_pending", "reconcile_more": True}
+    )
+    processor["WaitToReconcile"]["Seconds"] = 0
+    processor["ReconcileMove"] = {
+        "Type": "Pass",
+        "Parameters": {"tenant_id.$": "$.tenant_id", "to_addr.$": "$.to_addr",
+                       "outcome": "moved", "reconcile_more": False},
+        "Next": "MoveSettled",
+    }
+    result = _run(sfn, d)
+    assert result["status"] == "SUCCEEDED"
+    assert json.loads(result["output"])["results"] == [
+        {"tenant_id": "t-1", "to_addr": "10.0.0.2:8080", "outcome": "moved",
+         "reconcile_more": False},
+    ]
 
 
 @pytest.fixture
@@ -266,8 +301,10 @@ def test_run_moves_each_planned_tenant(sfn, definition):
     assert result["status"] == "SUCCEEDED"
     out = json.loads(result["output"])
     assert out["results"] == [
-        {"tenant_id": "t-1", "to_addr": "10.0.0.2:8080", "outcome": "moved"},
-        {"tenant_id": "t-2", "to_addr": "10.0.0.3:8080", "outcome": "moved"},
+        {"tenant_id": "t-1", "to_addr": "10.0.0.2:8080", "outcome": "moved",
+         "reconcile_more": False},
+        {"tenant_id": "t-2", "to_addr": "10.0.0.3:8080", "outcome": "moved",
+         "reconcile_more": False},
     ]
 
 

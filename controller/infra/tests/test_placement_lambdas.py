@@ -559,6 +559,8 @@ class World:
     The source released epoch 4 on drain. The target's adopt acquired the lease (epoch 5) but
     its restore takes `restore_seconds`; the controller's HTTP call times out first. `outcome`
     is what the restore does in the end: "ok" (target keeps the lease) or "fail" (it releases).
+    As in the worker contract, a repeat adopt on the target while its restore is still running
+    answers 503: it holds the lease but is not serving yet.
     Every call is logged as (time, worker, path).
     """
 
@@ -590,6 +592,8 @@ class World:
             return 200, {"released": True, "epoch": EPOCH}
         # adopt
         if self.holder == worker:
+            if worker == "target" and self.target_since is not None:
+                return 503, {"error": {"code": "RESTORE_IN_PROGRESS"}}
             return 200, {"epoch": self.epoch}  # idempotent
         if self.holder is not None:
             return 409, {"error": {"code": "WRONG_OWNER"}}
@@ -639,13 +643,108 @@ def test_timeout_then_target_finishes_restore_late_counts_as_moved(clock, monkey
     assert world.holder == "target"
 
 
-def test_restore_outlasting_the_window_is_settled_by_asking_the_target(clock, monkeypatch):
-    # The source never gets the tenant back inside the window; the final adopt on the target
-    # (idempotent: it holds the lease) says who owns it.
+def _reconcile_in(world, monkeypatch, pending):
+    monkeypatch.setattr(move_tenant, "post_json", world.post)
+    return move_tenant.lambda_handler(pending)
+
+
+def test_restore_outlasting_the_window_is_pending_not_orphaned(clock, monkeypatch):
+    # The restore is still running when the window ends: the final adopt on the target gets
+    # 503. Nobody can say yet whether it will serve or release, so the move stays open.
     world = World(clock, restore_seconds=10_000, outcome="fail")
     out = _move_in(world, monkeypatch)
-    assert out["outcome"] == move_tenant.MOVED
+    assert out["outcome"] == move_tenant.ADOPT_PENDING
+    assert out["reconcile_more"] is True
+    assert out["target_asked"] is True
+    assert out["reconcile_attempts"] == 0
+    assert "target is still restoring" in out["detail"]
     assert world.holder == "target"
+
+
+@pytest.mark.parametrize("ending", ["ok", "fail"])
+def test_reconcile_while_still_restoring_stays_pending(clock, monkeypatch, ending):
+    world = World(clock, restore_seconds=10_000, outcome=ending)
+    out = _move_in(world, monkeypatch)
+    clock.sleep(30)
+    again = _reconcile_in(world, monkeypatch, out)
+    assert again["outcome"] == move_tenant.ADOPT_PENDING
+    assert again["reconcile_attempts"] == 1
+    assert again["reconcile_more"] is True
+    assert again["detail"].count("; reconcile") == 1
+
+
+def test_late_restore_success_after_the_window_is_reconciled_as_moved(clock, monkeypatch):
+    world = World(clock, restore_seconds=10_000, outcome="ok")
+    out = _move_in(world, monkeypatch)
+    assert out["outcome"] == move_tenant.ADOPT_PENDING
+
+    clock.sleep(10_000)  # the restore finishes and the target serves
+    calls_before = len(world.calls)
+    done = _reconcile_in(world, monkeypatch, out)
+    assert done["outcome"] == move_tenant.MOVED
+    assert done["epoch"] == EPOCH + 1
+    assert done["reconcile_more"] is False
+    assert world.holder == "target"
+    # Source asked first (WRONG_OWNER: the target holds it), then the target.
+    assert [w for _, w, _ in world.calls[calls_before:]] == ["source", "target"]
+
+
+def test_late_restore_failure_after_the_window_is_reclaimed_by_the_source(clock, monkeypatch):
+    world = World(clock, restore_seconds=10_000, outcome="fail")
+    out = _move_in(world, monkeypatch)
+    assert out["outcome"] == move_tenant.ADOPT_PENDING
+
+    clock.sleep(10_000)  # the restore fails and the target releases the lease
+    calls_before = len(world.calls)
+    done = _reconcile_in(world, monkeypatch, out)
+    assert done["outcome"] == move_tenant.ROLLED_BACK
+    assert world.holder == "source"
+    assert done["epoch"] == world.epoch == EPOCH + 2
+    assert "source took it back" in done["detail"]
+    # The released target is never asked to adopt (and restore) again.
+    assert [w for _, w, _ in world.calls[calls_before:]] == ["source"]
+
+
+def test_reconcile_stops_after_max_attempts(clock, monkeypatch):
+    monkeypatch.setenv("RECONCILE_MAX_ATTEMPTS", "2")
+    world = World(clock, restore_seconds=10_000, outcome="ok")
+    out = _move_in(world, monkeypatch)
+    for expected_more in (True, False):
+        out = _reconcile_in(world, monkeypatch, out)
+        assert out["outcome"] == move_tenant.ADOPT_PENDING
+        assert out["reconcile_more"] is expected_more
+    assert out["reconcile_attempts"] == 2
+
+
+def test_final_target_503_is_pending_over_http(worker):
+    source = worker({DRAIN: RELEASED, ADOPT: WRONG})
+    target = worker({ADOPT: (503, {"error": {"code": "RESTORE_IN_PROGRESS"}})})
+    out = _move(source.addr, target.addr)
+    assert out["outcome"] == move_tenant.ADOPT_PENDING
+    assert "target is still restoring" in out["detail"]
+
+
+def test_reconcile_sees_a_third_owner(worker):
+    source = worker({ADOPT: WRONG})
+    target = worker({ADOPT: WRONG})
+    pending = {"tenant_id": "acme-corp", "from_addr": source.addr, "from_task": "task-src",
+               "from_epoch": EPOCH, "to_addr": target.addr, "outcome": "adopt_pending",
+               "epoch": None, "detail": "x", "target_asked": True, "reconcile_attempts": 3,
+               "reconcile_more": True}
+    out = move_tenant.lambda_handler(pending)
+    assert out["outcome"] == move_tenant.OWNER_CHANGED
+    assert out["reconcile_attempts"] == 4
+
+
+def test_reconcile_does_not_ask_a_target_that_was_never_asked(worker):
+    source = worker({ADOPT: WRONG})
+    target = worker({ADOPT: _adopted(EPOCH + 1)})
+    pending = {"tenant_id": "acme-corp", "from_addr": source.addr, "from_task": "task-src",
+               "from_epoch": EPOCH, "to_addr": target.addr, "outcome": "adopt_pending",
+               "detail": "x", "target_asked": False, "reconcile_attempts": 0}
+    out = move_tenant.lambda_handler(pending)
+    assert out["outcome"] == move_tenant.ADOPT_PENDING
+    assert target.calls == []
 
 
 def test_target_wrong_owner_ends_the_move_without_waiting(clock, monkeypatch):

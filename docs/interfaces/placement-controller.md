@@ -44,13 +44,19 @@ State machine `mtdb-dev-placement-rebalance`:
 ```
 PlanRebalance ──► HasMoves
                    ├─ skipped / dry run / no moves ─► NothingToMove
-                   └─ moves ─► MoveEach (Map, one move at a time: MoveTenant) ─► Rebalanced
+                   └─ moves ─► MoveEach (Map, one move at a time) ─► Rebalanced
+
+MoveEach item:
+  MoveTenant ─► MoveSettled?
+                 ├─ reconcile_more ─► WaitToReconcile (30 s) ─► ReconcileMove ─► MoveSettled?
+                 └─ otherwise ─► MoveDone
 ```
 
 | Step | Lambda | Where | What it does |
 |---|---|---|---|
 | `PlanRebalance` | `mtdb-dev-placement-plan-rebalance` | outside the VPC | Reads running tasks, live leases and tenant status. Plans moves from the busiest task to the idlest while they differ by `threshold` or more, at most `max_moves`. Only `ACTIVE` tenants move; the others still count as load. Plans nothing if another run is in progress |
 | `MoveTenant` | `mtdb-dev-placement-move-tenant` | inside the worker VPC | The drain handshake below, for one tenant |
+| `ReconcileMove` | the same Lambda, called with an `adopt_pending` output | inside the worker VPC | Settles a move whose restore was still running (below) |
 
 Input (all optional):
 
@@ -84,7 +90,18 @@ The plan gives `{"tenant_id", "from_addr", "from_task", "from_epoch", "to_addr"}
    timed out may still be restoring while holding the lease, and may fail later and release it.
    So the controller asks the source again every 10 s for up to 180 s. When the window ends, it
    sends the target one more `adopt` (only if the target was asked in step 2): `200` means the
-   target finished late and owns the tenant (`moved`); anything else is `orphaned`.
+   target finished late and owns the tenant (`moved`). `503` means its restore is **still
+   running**, so the move is `adopt_pending`, not `orphaned` (the same if the source answered
+   its last adopt-back with `503`). Anything else is `orphaned`.
+5. **Reconcile** an `adopt_pending` move: the workflow waits 30 s and calls the Lambda again
+   with the pending output, up to 20 times (about 10 minutes). Each call sends `adopt` to the
+   **source first**: `200` means the target's restore failed and released the lease, and the
+   source took the tenant back (`rolled_back`). Asking the source first means a target that
+   released is never asked to restore again. If the source answers `409 WRONG_OWNER`, the
+   **target** is asked: `200` is `moved`, `409 WRONG_OWNER` is `owner_changed` (a third task
+   holds it), and `503` or no answer stays `adopt_pending`. When the attempts run out it stays
+   `adopt_pending` with `reconcile_more: false`, logged at ERROR, for an operator or the orphan
+   sweep (CP-09).
 
 | Outcome | When | State afterwards |
 |---|---|---|
@@ -92,8 +109,12 @@ The plan gives `{"tenant_id", "from_addr", "from_task", "from_epoch", "to_addr"}
 | `owner_changed` | drain `409 WRONG_OWNER` (source no longer holds `e`), or an adopt `409 WRONG_OWNER` | someone else moved it; nothing done |
 | `drain_refused` | drain answered anything else | source still owns it at `e` |
 | `moved` (late) | target timed out, then finished restoring; found out by the last adopt to the target | target owns it; `detail` says so |
-| `rolled_back` | target failed, source adopted back (possibly after waiting for the target to release) | source owns it (`e+2` if the target had acquired first, `e+1` if only the source re-acquired, `e` if it never released) |
-| `orphaned` | nobody adopted, also after the rollback wait (or the source could not be reached to confirm it kept the tenant) | possibly no owner until failover / orphan sweep (CP-08, CP-09). Logged at ERROR |
+| `rolled_back` | target failed, source adopted back (possibly after waiting for the target to release, or in a reconcile call) | source owns it (`e+2` if the target had acquired first, `e+1` if only the source re-acquired, `e` if it never released) |
+| `adopt_pending` | a restore was still running (`503`) when the rollback window ended | not final: the restoring task holds the lease. Reconciled as above; `reconcile_more: false` once the attempts are used up (logged at ERROR) |
+| `orphaned` | nobody adopted, also after the rollback wait, and no restore is running (or the source could not be reached to confirm it kept the tenant) | possibly no owner until failover / orphan sweep (CP-08, CP-09). Logged at ERROR |
+
+Every output also has `target_asked` (the target got an `adopt` in step 2),
+`reconcile_attempts` and `reconcile_more` (true only for `adopt_pending` with attempts left).
 
 Each move's outcome is in the run's output under `results`. A move never raises for a worker
 answer, so one bad move doesn't stop the others. Retrying a move is safe: the drain is fenced
@@ -101,7 +122,8 @@ by `e`, so a repeat after a finished move gets `WRONG_OWNER` and does nothing.
 
 Timeouts: drain 60 s (the source's final WAL sync), adopt 120 s (the target's restore), then
 the rollback wait of up to 180 s. The move Lambda's timeout (about 12 minutes) covers drain +
-adopt + the rollback wait + one last adopt on each task.
+adopt + the rollback wait + one last adopt on each task. A reconcile call sends at most two
+adopts; the wait between calls is in the workflow, not the Lambda.
 
 ### Worker endpoints needed (CL-10, CL-06)
 

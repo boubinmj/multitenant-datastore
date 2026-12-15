@@ -9,7 +9,15 @@ Rebalance: state machine `mtdb-dev-placement-rebalance`.
 
     PlanRebalance ──► HasMoves
                        ├─ skipped / dry run / no moves ─► NothingToMove (Succeed)
-                       └─ moves ─► MoveEach (Map, one at a time: MoveTenant) ─► Rebalanced
+                       └─ moves ─► MoveEach (Map, one at a time) ─► Rebalanced
+
+    MoveEach item: MoveTenant ─► MoveSettled?
+                                  ├─ reconcile_more ─► WaitToReconcile ─► ReconcileMove ─┐
+                                  │        ▲─────────────────────────────────────────────┘
+                                  └─ otherwise ─► MoveDone
+
+ReconcileMove is the same Lambda called with an `adopt_pending` output: a restore was still
+running after the rollback window, so the outcome is not final yet.
 
 PlanRebalance (outside the VPC: ECS, DynamoDB, Step Functions) picks at most a few ACTIVE
 tenants from the busiest task for the idlest. MoveTenant (inside the worker VPC) runs the
@@ -67,6 +75,10 @@ ADOPT_TIMEOUT_SECONDS = 120
 # target once more for its final state.
 ROLLBACK_WINDOW_SECONDS = 180
 ROLLBACK_INTERVAL_SECONDS = 10
+# An `adopt_pending` move (a restore still running after the rollback window) is checked again
+# every RECONCILE_EVERY, at most RECONCILE_MAX_ATTEMPTS times (about 10 minutes).
+RECONCILE_EVERY = Duration.seconds(30)
+RECONCILE_MAX_ATTEMPTS = 20
 
 
 class PlacementController(Construct):
@@ -172,6 +184,7 @@ class PlacementController(Construct):
                 "ADOPT_TIMEOUT_SECONDS": str(ADOPT_TIMEOUT_SECONDS),
                 "ROLLBACK_WINDOW_SECONDS": str(ROLLBACK_WINDOW_SECONDS),
                 "ROLLBACK_INTERVAL_SECONDS": str(ROLLBACK_INTERVAL_SECONDS),
+                "RECONCILE_MAX_ATTEMPTS": str(RECONCILE_MAX_ATTEMPTS),
             },
             # Worst case: drain, adopt on the target, the rollback window plus one last adopt
             # on the source, then one adopt on the target to learn its final state.
@@ -215,6 +228,22 @@ class PlacementController(Construct):
             output_path="$.Payload",
             # The default retries on Lambda service errors are safe: the drain is fenced by
             # from_epoch, so a repeat after a finished move gets WRONG_OWNER and does nothing.
+        )
+        reconcile = tasks.LambdaInvoke(
+            self,
+            "ReconcileMove",
+            lambda_function=self.move,
+            payload=sfn.TaskInput.from_json_path_at("$"),
+            output_path="$.Payload",
+            # Retries are safe too: reconcile only sends idempotent adopts.
+        )
+        settled = sfn.Choice(self, "MoveSettled")
+        wait = sfn.Wait(self, "WaitToReconcile", time=sfn.WaitTime.duration(RECONCILE_EVERY))
+        move.next(settled)
+        wait.next(reconcile)
+        reconcile.next(settled)
+        settled.when(sfn.Condition.boolean_equals("$.reconcile_more", True), wait).otherwise(
+            sfn.Pass(self, "MoveDone")
         )
         move_each = sfn.Map(
             self,
