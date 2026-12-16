@@ -237,11 +237,17 @@ class EdgeApi(Construct):
         # Without this, an unknown path sent WITH an Authorization header
         # comes back as a 403 signature error instead of 404.
         not_found = _mock(404, error_body("NOT_FOUND", "Route not found"))
+        not_found_responses = [apigw.MethodResponse(status_code="404")]
+        not_found_options = apigw.MethodOptions(method_responses=not_found_responses)
+        # The root needs its own ANY. add_proxy() on the root also adds ANY to
+        # "/", but without the proxy's default integration, so "/" got a bare
+        # MOCK with no request template and every call to the base URL failed
+        # with a 500 API_CONFIGURATION_ERROR ("Unable to parse statusCode").
+        # add_proxy() skips the root when it already has ANY.
+        self.api.root.add_method("ANY", not_found, method_responses=not_found_responses)
         for parent in (self.api.root, v1):
             parent.add_proxy(
                 default_integration=not_found,
                 any_method=True,
-                default_method_options=apigw.MethodOptions(
-                    method_responses=[apigw.MethodResponse(status_code="404")]
-                ),
+                default_method_options=not_found_options,
             )

@@ -89,6 +89,16 @@ def test_error_contract_gateway_responses():
         )
 
 
+def test_every_catch_all_has_the_404_mock():
+    # Regression: "/" got a bare MOCK (no request template) -> 500 INTERNAL.
+    methods = _template().find_resources("AWS::ApiGateway::Method", {"Properties": {"HttpMethod": "ANY"}})
+    assert len(methods) == 3
+    for m in methods.values():
+        integration = m["Properties"]["Integration"]
+        assert integration["RequestTemplates"] == {"application/json": '{"statusCode": 404}'}
+        assert integration["IntegrationResponses"][0]["StatusCode"] == "404"
+
+
 def test_unknown_routes_return_404():
     _template().has_resource_properties(
         "AWS::ApiGateway::Method",
