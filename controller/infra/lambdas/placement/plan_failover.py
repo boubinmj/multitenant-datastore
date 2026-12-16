@@ -21,11 +21,19 @@ together. Instead it sweeps the placement table each time:
 Each orphan goes to the least-loaded running task, counting the orphans already given out
 (policy.assign_orphans), with fallbacks if that task answers with an error.
 
+Rounds: after every round of adoptions the workflow calls this again, which re-reads the
+placement table. A tenant whose adopt hit EPOCH_MISMATCH (the lease moved on to a newer epoch
+since this read), was left `unplaced`, or whose new owner died, shows up again as orphaned (or
+held) and is planned from its current epoch. After MAX_ROUNDS rounds of adoptions the plan
+stops adopting and lists what is left in `still_orphaned` (logged at ERROR), so a tenant every
+task refuses can't loop forever.
+
 Input: the workflow's state: {"trigger": {...the stop event's task_arn and time...},
-        "passes": n (absent on the first call)}
-Output: {"trigger", "passes", "wait_seconds", "adoptions": [{"tenant_id", "from_epoch",
-         "from_addr", "to_addr", "candidates"}], "held_by_stopped": [...], "never_placed": [...],
-         "load": {...}}
+        "passes": n, "rounds": n, "results": [...the last round's adoptions...]} (all but
+        trigger absent on the first call)
+Output: {"trigger", "passes", "rounds", "wait_seconds", "adoptions": [{"tenant_id",
+         "from_epoch", "from_addr", "to_addr", "candidates"}], "held_by_stopped": [...],
+         "never_placed": [...], "still_orphaned": [...], "last_results": [...], "load": {...}}
     `wait_seconds` > 0 means: wait that long, then call this again (adoptions is empty then).
     After MAX_PASSES waits it plans with what is orphaned by then and lists the rest in
     `held_by_stopped` (they are left for the next run or the orphan sweep, CP-09).
@@ -59,6 +67,8 @@ EXPIRY_MARGIN_MS = 3_000
 # Waits for leases held by stopped tasks before planning without them. A lease is 30 s, so
 # more than one wait only happens while a task keeps renewing (it is stopping, not stopped).
 MAX_PASSES = 10
+# Rounds of adoptions per run (each followed by a fresh plan).
+MAX_ROUNDS = 3
 
 
 class NoWorkerAvailable(Exception):
@@ -68,8 +78,10 @@ class NoWorkerAvailable(Exception):
 def lambda_handler(event: dict, _context: Any = None) -> dict:
     event = event or {}
     passes = event.get("passes", 0)
-    if not isinstance(passes, int) or isinstance(passes, bool) or passes < 0:
-        raise ValueError(f"invalid passes: {passes!r}")
+    rounds = event.get("rounds", 0)
+    for name, value in (("passes", passes), ("rounds", rounds)):
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise ValueError(f"invalid {name}: {value!r}")
 
     placement_table = os.environ["PLACEMENT_TABLE_NAME"]
     now = fleet.now_ms()
@@ -105,10 +117,13 @@ def lambda_handler(event: dict, _context: Any = None) -> dict:
     result: dict = {
         "trigger": event.get("trigger"),
         "passes": passes,
+        "rounds": rounds,
         "wait_seconds": 0,
         "adoptions": [],
         "held_by_stopped": [p.tenant_id for p in held],
         "never_placed": never_placed,
+        "still_orphaned": [],
+        "last_results": event.get("results") or [],
         "load": {addr: load[addr] for addr in tasks},
     }
 
@@ -117,6 +132,11 @@ def lambda_handler(event: dict, _context: Any = None) -> dict:
         result["wait_seconds"] = max(1, math.ceil((latest + EXPIRY_MARGIN_MS - now) / 1000))
         result["passes"] = passes + 1
         logger.info(json.dumps(result))
+        return result
+
+    if orphans and rounds >= MAX_ROUNDS:
+        result["still_orphaned"] = [p.tenant_id for p in orphans]
+        logger.error(json.dumps(result))
         return result
 
     if orphans and not tasks:
@@ -135,6 +155,8 @@ def lambda_handler(event: dict, _context: Any = None) -> dict:
         }
         for tenant_id, ranked in targets.items()
     ]
+    if result["adoptions"]:
+        result["rounds"] = rounds + 1
     log = logger.error if held else logger.info  # held after MAX_PASSES: someone must look
     log(json.dumps(result))
     return result

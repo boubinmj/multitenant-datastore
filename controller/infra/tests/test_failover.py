@@ -9,6 +9,7 @@
 
 import copy
 import json
+import time
 from collections import Counter
 
 import pytest
@@ -345,6 +346,131 @@ def test_adopt_rejects_bad_input(change):
         failover_adopt.lambda_handler(event)
 
 
+# ---- review fixes: EPOCH_MISMATCH and a pending target that dies ---------------------------
+
+MISMATCH = (409, {"error": {"code": "EPOCH_MISMATCH"}, "epoch": EPOCH + 1})
+
+
+def test_epoch_mismatch_stops_without_trying_fallbacks_with_the_stale_epoch(worker):
+    target = worker({ADOPT: MISMATCH})
+    spare = worker({ADOPT: _adopted()})
+
+    out = _adopt(target.addr, [spare.addr])
+    assert out["outcome"] == failover_adopt.EPOCH_CHANGED
+    assert out["reconcile_more"] is False
+    assert spare.calls == []  # the workflow replans from a fresh read instead
+
+
+def _dead_after_timeout(worker, monkeypatch):
+    """A target whose adopt times out (it may have taken the lease), and which then dies."""
+    monkeypatch.setenv("ADOPT_TIMEOUT_SECONDS", "0.2")
+    target = worker({ADOPT: lambda body: (time.sleep(0.6), RESTORING)[1]})
+    spare = worker({ADOPT: _adopted()})
+    pending = _adopt(target.addr, [spare.addr])
+    assert pending["outcome"] == failover_adopt.ADOPT_PENDING
+    assert "no reply" in pending["detail"]
+    target.server.shutdown()
+    target.server.server_close()  # dead: connections are refused from now on
+    return target, spare, pending
+
+
+def test_dead_pending_target_with_an_expired_lease_falls_back(tables, worker, monkeypatch):
+    # Regression: adopt timeout, then the target dies, then its lease expires. A dead task can
+    # never answer WRONG_OWNER, so the placement table decides, and the fallback adopts.
+    client, use = tables
+    use(cp07.FakeEcs([]))
+    target, spare, pending = _dead_after_timeout(worker, monkeypatch)
+    _item(client, "acme-corp", addr=target.addr, until=NOW - 10_000, epoch=EPOCH)
+
+    done = failover_adopt.lambda_handler(pending)
+    assert done["outcome"] == failover_adopt.ADOPTED
+    assert done["to_addr"] == spare.addr
+    assert done["tried"] == [target.addr, spare.addr]
+    assert spare.calls == [(ADOPT, {"from_epoch": EPOCH})]
+
+
+def test_dead_pending_target_that_had_acquired_is_replanned(tables, worker, monkeypatch):
+    # It took the lease (epoch + 1) before dying: the fallback refuses the stale epoch, and the
+    # next round plans from the current one.
+    client, use = tables
+    use(cp07.FakeEcs([]))
+    monkeypatch.setenv("ADOPT_TIMEOUT_SECONDS", "0.2")
+    target = worker({ADOPT: lambda body: (time.sleep(0.6), RESTORING)[1]})
+    spare = worker({ADOPT: MISMATCH})
+    pending = _adopt(target.addr, [spare.addr])
+    target.server.shutdown()
+    target.server.server_close()
+    _item(client, "acme-corp", addr=target.addr, until=NOW - 10_000, epoch=EPOCH + 1)
+
+    done = failover_adopt.lambda_handler(pending)
+    assert done["outcome"] == failover_adopt.EPOCH_CHANGED
+    assert spare.calls == [(ADOPT, {"from_epoch": EPOCH})]
+
+
+def test_unreachable_pending_target_with_a_live_lease_stays_pending(tables, worker,
+                                                                    monkeypatch):
+    client, use = tables
+    use(cp07.FakeEcs([]))
+    target, spare, pending = _dead_after_timeout(worker, monkeypatch)
+    # Still inside the skew margin after expiry: not free yet.
+    _item(client, "acme-corp", addr=target.addr, until=NOW - 1_000, epoch=EPOCH + 1)
+
+    again = failover_adopt.lambda_handler(pending)
+    assert again["outcome"] == failover_adopt.ADOPT_PENDING
+    assert again["reconcile_more"] is True
+    assert spare.calls == []
+
+
+def test_unreachable_pending_target_while_another_task_holds_it(tables, worker, monkeypatch):
+    client, use = tables
+    use(cp07.FakeEcs([]))
+    target, spare, pending = _dead_after_timeout(worker, monkeypatch)
+    _item(client, "acme-corp", addr=B, until=NOW + 20_000, epoch=EPOCH + 2)
+
+    done = failover_adopt.lambda_handler(pending)
+    assert done["outcome"] == failover_adopt.OWNER_CHANGED
+    assert spare.calls == []
+
+
+def test_plan_stops_adopting_after_max_rounds(tables):
+    client, use = tables
+    use(cp07.FakeEcs(cp07._ips(A)))
+    _item(client, "t-orphan", addr=DEAD, until=NOW - 1)
+    last = [{"tenant_id": "t-orphan", "outcome": "unplaced"}]
+
+    out = plan_failover.lambda_handler({"rounds": plan_failover.MAX_ROUNDS, "results": last})
+    assert out["adoptions"] == []
+    assert out["still_orphaned"] == ["t-orphan"]
+    assert out["last_results"] == last
+
+
+def test_plan_counts_rounds_of_adoptions(tables):
+    client, use = tables
+    use(cp07.FakeEcs(cp07._ips(A)))
+    _item(client, "t-orphan", addr=DEAD, until=NOW - 1)
+    assert plan_failover.lambda_handler({"rounds": 1})["rounds"] == 2
+
+
+def test_plan_replans_an_epoch_mismatch_from_the_current_epoch(tables):
+    # The round before hit EPOCH_MISMATCH: the next plan reads the newer epoch.
+    client, use = tables
+    use(cp07.FakeEcs(cp07._ips(A)))
+    _item(client, "t-moved", epoch=9)  # free again at a newer epoch
+    out = plan_failover.lambda_handler(
+        {"rounds": 1, "results": [{"tenant_id": "t-moved", "outcome": "epoch_changed"}]}
+    )
+    assert [(a["tenant_id"], a["from_epoch"]) for a in out["adoptions"]] == [("t-moved", 9)]
+
+
+def test_failover_adopt_may_only_read_one_placement_item(stack_json):
+    statements = cdk_cp07._policy_statements(stack_json, "PlacementControllerFailoverAdopt")
+    dynamo = [s for s in statements if any(a.startswith("dynamodb:")
+                                           for a in cdk_cp07._actions(s))]
+    assert [cdk_cp07._actions(s) for s in dynamo] == [["dynamodb:GetItem"]]
+    fn = cdk_cp07._function(stack_json, FAILOVER_ADOPT_FUNCTION_NAME)
+    assert "PLACEMENT_TABLE_NAME" in fn["Environment"]["Variables"]
+
+
 # ---- CDK ------------------------------------------------------------------------------------
 
 
@@ -372,7 +498,9 @@ def test_failover_adopt_security_group_only_reaches_worker_port(stack_json):
         {
             "GroupDescription": Match.string_like_regexp("failover_adopt"),
             "SecurityGroupEgress": [
-                Match.object_like({"FromPort": 8080, "ToPort": 8080, "IpProtocol": "tcp"})
+                Match.object_like({"FromPort": 8080, "ToPort": 8080, "IpProtocol": "tcp"}),
+                # DynamoDB through the gateway endpoint (no NAT in the worker VPC).
+                Match.object_like({"FromPort": 443, "ToPort": 443, "IpProtocol": "tcp"}),
             ],
         },
     )
@@ -431,6 +559,9 @@ def test_definition_waits_for_leases_then_plans_again(definition):
     assert states["WaitForLeases"]["SecondsPath"] == "$.wait_seconds"
     assert states["WaitForLeases"]["Next"] == "PlanFailover"
     assert choice["Default"] == "AdoptEach"
+    # Every round of adoptions is followed by a fresh plan (re-reads placement, replans
+    # EPOCH_MISMATCH and unplaced tenants); plan_failover caps the rounds.
+    assert states["AdoptEach"]["Next"] == "PlanFailover"
 
 
 def test_definition_adopts_a_few_at_a_time_and_reconciles(definition):
@@ -446,10 +577,21 @@ def test_definition_adopts_a_few_at_a_time_and_reconciles(definition):
 
 
 def _patched(definition, plan):
+    """PlanFailover returns `plan` first, and nothing to do once a round has run."""
     d = copy.deepcopy(definition)
     states = d["States"]
-    states["PlanFailover"] = {"Type": "Pass", "Result": plan,
-                              "Next": states["PlanFailover"]["Next"]}
+    after = states["PlanFailover"]["Next"]
+    states["PlanFailover"] = {
+        "Type": "Choice",
+        "Choices": [{"Variable": "$.results", "IsPresent": True, "Next": "PlanAgain"}],
+        "Default": "PlanFirst",
+    }
+    states["PlanFirst"] = {"Type": "Pass", "Result": plan, "Next": after}
+    states["PlanAgain"] = {
+        "Type": "Pass",
+        "Parameters": {"wait_seconds": 0, "adoptions": [], "last_results.$": "$.results"},
+        "Next": after,
+    }
     processor = states["AdoptEach"]["ItemProcessor"]["States"]
     processor["AdoptTenant"] = {
         "Type": "Pass",
@@ -470,7 +612,10 @@ def test_run_adopts_each_orphan(sfn, definition):
     plan = {"wait_seconds": 0, "adoptions": ADOPTIONS}
     result = cdk_cp07._run(sfn, _patched(definition, plan))
     assert result["status"] == "SUCCEEDED"
-    assert sorted(json.loads(result["output"])["results"], key=lambda r: r["tenant_id"]) == [
+    # The run ends with the next round's plan, which reports the round it followed.
+    out = json.loads(result["output"])
+    assert out["adoptions"] == []
+    assert sorted(out["last_results"], key=lambda r: r["tenant_id"]) == [
         {"tenant_id": "t-1", "to_addr": A, "outcome": "adopted", "reconcile_more": False},
         {"tenant_id": "t-2", "to_addr": B, "outcome": "adopted", "reconcile_more": False},
     ]
@@ -479,4 +624,4 @@ def test_run_adopts_each_orphan(sfn, definition):
 def test_run_with_nothing_orphaned_adopts_nothing(sfn, definition):
     result = cdk_cp07._run(sfn, _patched(definition, {"wait_seconds": 0, "adoptions": []}))
     assert result["status"] == "SUCCEEDED"
-    assert "results" not in json.loads(result["output"])
+    assert "last_results" not in json.loads(result["output"])

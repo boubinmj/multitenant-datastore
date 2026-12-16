@@ -36,7 +36,7 @@ every ECS "Task State Change" to STOPPED for a worker task of the service.
     PlanFailover ──► LeasesExpired?
                       ├─ wait_seconds > 0 ─► WaitForLeases ─► PlanFailover
                       ├─ no adoptions ─► NothingToFailOver (Succeed)
-                      └─ otherwise ─► AdoptEach (Map) ─► FailedOver (Succeed)
+                      └─ otherwise ─► AdoptEach (Map) ─► PlanFailover (the next round)
 
     AdoptEach item: AdoptTenant ─► AdoptSettled?
                                     ├─ reconcile_more ─► WaitToReconcileAdopt ─► ReconcileAdopt ─┐
@@ -377,6 +377,11 @@ class PlacementController(Construct):
         self.failover_security_group.add_egress_rule(
             ec2.Peer.any_ipv4(), ec2.Port.tcp(WORKER_PORT), "Worker API (adopt)"
         )
+        # DynamoDB through the VPC's gateway endpoint (the VPC has no NAT or internet gateway),
+        # to read the placement item when a pending task stops answering.
+        self.failover_security_group.add_egress_rule(
+            ec2.Peer.any_ipv4(), ec2.Port.tcp(443), "DynamoDB (gateway endpoint)"
+        )
         self.failover_adopt = self._function(
             "FailoverAdoptFunction",
             FAILOVER_ADOPT_FUNCTION_NAME,
@@ -384,6 +389,7 @@ class PlacementController(Construct):
             code,
             description="CP-08: adopt one orphaned tenant on a running worker task",
             environment={
+                "PLACEMENT_TABLE_NAME": placement_table.table_name,
                 "ADOPT_TIMEOUT_SECONDS": str(ADOPT_TIMEOUT_SECONDS),
                 "RECONCILE_MAX_ATTEMPTS": str(RECONCILE_MAX_ATTEMPTS),
             },
@@ -392,6 +398,10 @@ class PlacementController(Construct):
             vpc=vpc,
             vpc_subnets=ec2.SubnetSelection(subnets=[subnet]),
             security_groups=[self.failover_security_group],
+        )
+        # GetItem only, never a write: every lease write stays with the workers.
+        self.failover_adopt.add_to_role_policy(
+            iam.PolicyStatement(actions=["dynamodb:GetItem"], resources=[placement_table.table_arn])
         )
 
         plan = tasks.LambdaInvoke(
@@ -454,7 +464,10 @@ class PlacementController(Construct):
                 sfn.Condition.is_not_present("$.adoptions[0]"),
                 sfn.Succeed(self, "NothingToFailOver"),
             )
-            .otherwise(adopt_each.next(sfn.Succeed(self, "FailedOver")))
+            # Plan again after every round: it re-reads the placement table, so adoptions that
+            # hit EPOCH_MISMATCH, were left unplaced or lost their new owner are replanned from
+            # the current epoch. plan_failover stops adopting after MAX_ROUNDS rounds.
+            .otherwise(adopt_each.next(plan))
         )
         plan.next(expired)
 

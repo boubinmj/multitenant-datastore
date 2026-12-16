@@ -123,10 +123,19 @@ The plan gives `{"tenant_id", "from_addr", "from_task", "from_epoch", "to_addr"}
 | `moved` (late) | target timed out, then finished restoring; found out by the last adopt to the target | target owns it; `detail` says so |
 | `rolled_back` | target failed, source adopted back (possibly after waiting for the target to release, or in a reconcile call) | source owns it (`e+2` if the target had acquired first, `e+1` if only the source re-acquired, `e` if it never released) |
 | `adopt_pending` | a restore was still running (`503`), or the last `adopt` got no reply (timeout, reset), when the rollback window ended | not final: the restoring task holds the lease. Reconciled as above; `reconcile_more: false` once the attempts are used up (logged at ERROR) |
+| `epoch_changed` | the source refused its adopt-back with `409 EPOCH_MISMATCH`, also when asked again at the epoch it reported | possibly no owner until failover / orphan sweep (CP-08, CP-09), which plan from the current epoch. Logged at ERROR |
 | `orphaned` | nobody adopted, also after the rollback wait, and every last `adopt` got an error answer or was never sent (refused, unreachable) (or the source could not be reached to confirm it kept the tenant) | possibly no owner until failover / orphan sweep (CP-08, CP-09). Logged at ERROR |
 
 Every output also has `target_asked` (the target got an `adopt` in step 2),
 `reconcile_attempts` and `reconcile_more` (true only for `adopt_pending` with attempts left).
+
+**`409 EPOCH_MISMATCH`** (the adopt below acquires only while the epoch is still
+`from_epoch`): from the target in step 2 it is handled like a failed adopt, so the move rolls
+back to the source. From the source, the adopt-back is sent **once more** with the `epoch` the
+answer reports. The usual case is a target that acquired (`e+1`), failed its restore and
+released: the source then acquires `e+2` and restores from the newest generation, which is
+safe because that generation was never served (rule 4 of `adopt` below). A second mismatch, or
+one without an `epoch`, ends the move as `epoch_changed`.
 
 Each move's outcome is in the run's output under `results`. A move never raises for a worker
 answer, so one bad move doesn't stop the others. Retrying a move is safe: the drain is fenced
@@ -170,10 +179,23 @@ Without the flag:
    tenant is still running on this task, answer `503` (not `200`) and do not start a second
    restore: the controller asks again after a timeout, and `200` must mean "restored and
    serving".
-2. `acquire(tenant, task, addr)`: the epoch becomes `e+1`. Conflict: `409 WRONG_OWNER`.
-3. Restore the database from `gen-{e}` (snapshot + WAL). If this task still has a local file
-   written under `e` (a rollback to the source), it may use that instead.
-4. Start replication to `gen-{e+1}`, then serve.
+2. `acquire(tenant, task, addr)` **with the epoch check in the same conditional write**
+   (required, CP-08 review): `(attribute_not_exists(owner_task) OR lease_until < :now) AND
+   epoch = :from_epoch`, then `ADD epoch 1`, so the epoch becomes `e+1`. If the write fails,
+   read the item: a live lease held by another task is `409 WRONG_OWNER`; a free lease at an
+   epoch other than `e` is `409 EPOCH_MISMATCH` with the current epoch in the body
+   (`{"error": {"code": "EPOCH_MISMATCH", ...}, "epoch": <current>}`; DynamoDB's
+   `ReturnValuesOnConditionCheckFailure=ALL_OLD` gives it without a second read). Never
+   acquire on a free lease alone: if another task acquired and released after the controller
+   read `e`, restoring `gen-{e}` would drop everything written under the newer epoch. A check
+   after acquiring is too late (the lease is taken and the restore started).
+3. Restore the database from `gen-{e}` (snapshot + WAL). If `gen-{e}` has no snapshot (its
+   owner acquired but never served, rule 4), restore from the newest earlier generation that
+   has one. If this task still has a local file written under `e` (a rollback to the source),
+   it may use that instead, but only a file written under exactly `e`.
+4. Start replication to `gen-{e+1}`, and serve only once its **first snapshot is in S3**. So a
+   generation without a snapshot was never served, and step 3's fallback to an earlier one
+   loses nothing.
 5. Answer `200 {"tenant_id", "epoch": e+1, "owner_task", "owner_addr"}`. On a failed restore,
    release the lease and answer `5xx`, so the controller rolls back. A restore that is still
    running when the controller's call times out keeps the lease until it finishes or fails;
@@ -192,14 +214,14 @@ drain: each new owner restores from what the old owner had already replicated to
 |---|---|
 | Trigger | EventBridge rule `WorkerTaskStopped`: `aws.ecs` "ECS Task State Change", `lastStatus` `STOPPED`, the worker cluster, `group` `service:<worker service>`. Input `{"trigger": {"task_arn", "time"}}` |
 | State machine | `mtdb-dev-placement-failover` |
-| Lambdas | `mtdb-dev-placement-plan-failover` (outside the VPC: ECS + DynamoDB), `mtdb-dev-placement-failover-adopt` (inside the worker VPC) |
+| Lambdas | `mtdb-dev-placement-plan-failover` (outside the VPC: ECS + DynamoDB), `mtdb-dev-placement-failover-adopt` (inside the worker VPC; `GetItem` on the placement table through the VPC's DynamoDB gateway endpoint, egress on 443) |
 | Switch | the rule is created **disabled**; turn it on with the CDK context value `placementFailoverEnabled=true` once the workers have `adopt` (CL-06) |
 
 ```
 PlanFailover ──► LeasesExpired?
                   ├─ wait_seconds > 0 ─► WaitForLeases ─► PlanFailover
                   ├─ no adoptions ─► NothingToFailOver
-                  └─ adoptions ─► AdoptEach (Map, 4 at a time) ─► FailedOver
+                  └─ adoptions ─► AdoptEach (Map, 4 at a time) ─► PlanFailover (next round)
 
 AdoptEach item:
   AdoptTenant ─► AdoptSettled?
@@ -228,6 +250,13 @@ reports as RUNNING). With orphans but no running task (the service is still star
 replacement) the plan raises `NoWorkerAvailable`, which the workflow retries for about 20
 minutes.
 
+**Rounds.** After every round of adoptions the workflow plans again, from a fresh read of the
+placement table. A tenant whose adopt hit `EPOCH_MISMATCH`, was left `unplaced`, or whose new
+owner died shows up again and is planned from its **current** epoch. The round that finds
+nothing to adopt ends the run (`NothingToFailOver`, with the last round's outcomes in
+`last_results`). After 3 rounds of adoptions the plan stops adopting and lists what is left in
+`still_orphaned`, logged at ERROR.
+
 Each orphan goes to the running task with the fewest tenants, counting the orphans already
 given out in this run, so a dead task's tenants spread over the survivors. Two more tasks in
 that order are kept as fallbacks. One adoption is `{"tenant_id", "from_epoch", "from_addr",
@@ -244,14 +273,22 @@ win), restores from `gen-{e}` and serves.
 |---|---|
 | `200 {"epoch"}` | `adopted` |
 | `409 WRONG_OWNER` | `owner_changed`: another task holds the lease (another failover run, a rebalance). Nothing more done, never a second adopt |
+| `409 EPOCH_MISMATCH` | `epoch_changed`: the lease is free but at a newer epoch than the plan read. The task took nothing. The fallbacks are **not** tried with the stale epoch; the next round replans from the current one |
 | another error, or not sent (refused, unreachable) | the task did not take the lease: try the next candidate. None left: `unplaced`, logged at ERROR |
 | `503`, or no reply (timeout, reset) | `adopt_pending`: that task may hold the lease and be restoring |
 
 Reconcile an `adopt_pending` adoption (every 30 s, up to 20 times): a **check-only** adopt to
-the pending task. `200` is `adopted`; `503` or no reply stays pending; `409 WRONG_OWNER` means
-it does not hold the lease (its restore failed and released it, or another task holds it), so
-the remaining candidates get a normal adopt as above. So a task that released after a failed
-restore is never made to restore again.
+the pending task.
+
+| Check-only answer | What happens |
+|---|---|
+| `200` | `adopted` |
+| `503` | it is alive and still restoring: stays pending |
+| `409 WRONG_OWNER` | it does not hold the lease (its restore failed and released it, or another task holds it): the remaining candidates get a normal adopt as above |
+| no reply, refused, or an error answer | the task may have **died**, and a dead task never answers `WRONG_OWNER`. The placement item decides (strongly consistent `GetItem`): a live lease on the pending task stays pending; a live lease on another task is `owner_changed`; a free lease, or one that expired more than 3 s ago (clock skew), moves on to the remaining candidates. If the dead task had acquired (`e+1`), the candidate answers `EPOCH_MISMATCH` and the next round replans at `e+1` |
+
+So a task that released after a failed restore is never made to restore again, and a task that
+died mid-restore does not hold up the healthy fallbacks.
 
 Every output also has `epoch`, `detail`, `tried`, `reconcile_attempts` and `reconcile_more`.
 An `unplaced` tenant stays orphaned: the next failover run, or the orphan sweep (CP-09), places
@@ -267,7 +304,10 @@ tenants onto the same task; the next rebalance evens it out.
 
 ### What the worker must provide (CL-06)
 
-Nothing beyond `adopt` as specified below, including `check_only`. For failover specifically:
+`adopt` as specified above, including `check_only`, the **epoch check in the acquire**
+(step 2, `409 EPOCH_MISMATCH` with the current epoch) and **serving only after the first
+snapshot** (step 4). These are required before the failover rule or the rebalance schedule is
+turned on. For failover specifically:
 
 1. **Restore without a final sync.** The old owner never drained, so `gen-{e}` ends at its last
    Litestream sync. Restore the latest state there (snapshot + WAL); writes after that sync are
@@ -275,12 +315,10 @@ Nothing beyond `adopt` as specified below, including `check_only`. For failover 
 2. **Acquire only an expired or released lease**, as `acquire` already does. The controller
    relies on this to never make two owners.
 3. **Release on a failed restore and answer `5xx`**, so the controller tries the next task.
+   A task that dies mid-restore can't release; its lease expires and the controller moves on
+   to a fallback (see reconcile above).
 4. A **stopped task's stale writes are fenced**: it can only write under `gen-{e}`, which the
    new owner (`gen-{e+1}`) never reads (CL-05).
-
-Proposed (open question 5 below): acquire on `adopt` only if the item's epoch is still
-`from_epoch`, answering `409 WRONG_OWNER` otherwise. Today a target whose acquire lands on a
-later epoch (someone acquired and released in between) would restore an older generation.
 
 ### Testing it on AWS (the issue's "tested by killing a task")
 
@@ -319,7 +357,5 @@ ControlPlaneStack.
 3. **Concurrent provisions** can both pick the same least-loaded task (the count only changes
    once the lease exists). Fine at class scale, and the next rebalance evens it out.
 4. **Schedule.** Every 10 minutes, 3 moves, gap 2: fine for now?
-5. **Epoch check on adopt.** Should `adopt` acquire only while the item's epoch is still
-   `from_epoch` (409 otherwise)? It closes the gap above for failover and for rebalance.
-6. **Failover waits.** It waits out a stopped task's lease (up to 30 s + 3 s) rather than
+5. **Failover waits.** It waits out a stopped task's lease (up to 30 s + 3 s) rather than
    asking the task. Fine, or should a cleanly stopping task's release be relied on?

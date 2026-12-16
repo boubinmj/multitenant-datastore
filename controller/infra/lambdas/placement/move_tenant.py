@@ -35,6 +35,17 @@ Outcomes (the step never raises for a worker answer, so one bad move doesn't sto
   restore). Not final: the restore may still succeed or fail and release
   the lease. The workflow waits and calls this Lambda again with this output (reconcile, below)
   until the move settles or RECONCILE_MAX_ATTEMPTS is used up (then logged at ERROR).
+- `epoch_changed`: the source refused to take the tenant back with 409 EPOCH_MISMATCH even at
+  the epoch it reported (see below). The tenant may have no owner until failover / the orphan
+  sweep (CP-08, CP-09) places it from the current epoch. Logged at ERROR.
+
+EPOCH_MISMATCH (409): a worker acquires on adopt only while the stored epoch still equals
+`from_epoch` (one conditional write), so it never restores an older generation than the newest
+one. Its answer carries the current `epoch`. On the target (step 2) it is handled like a failed
+adopt: roll back to the source. On the source, the adopt is sent once more with the reported
+epoch: the usual case is a target that acquired (e+1), failed its restore and released, so the
+source restores from the newest generation (an unserved generation is empty and the worker
+restores the newest one with a snapshot, placement-controller.md).
 - `orphaned`: nobody adopted it, also after that wait, and no restore is running (every last
   adopt got an error answer or was never sent, e.g. connection refused). The tenant
   has no owner until failover / the orphan sweep (CP-08, CP-09) places it. Logged at ERROR.
@@ -88,6 +99,7 @@ DRAIN_REFUSED = "drain_refused"
 ROLLED_BACK = "rolled_back"
 ADOPT_PENDING = "adopt_pending"
 ORPHANED = "orphaned"
+EPOCH_CHANGED = "epoch_changed"
 
 # Adopt results that leave the lease's holder unknown: settle them later, never as orphaned.
 UNSETTLED = ("restoring", "no_reply")
@@ -193,8 +205,13 @@ def _check(event: dict) -> None:
 def _adopt(
     addr: str, tenant_id: str, from_epoch: int, timeout: float, *, check_only: bool = False
 ) -> tuple[str, Any]:
-    """('ok', epoch) | ('wrong_owner', None) | ('restoring', reason) | ('no_reply', reason)
-    | ('failed', reason).
+    """('ok', epoch) | ('wrong_owner', None) | ('epoch_mismatch', reason) | ('restoring', reason)
+    | ('no_reply', reason) | ('failed', reason).
+
+    `epoch_mismatch` (409 EPOCH_MISMATCH): the lease is free, but its epoch is no longer
+    `from_epoch`. The worker acquires only on a matching epoch (one conditional write), so it
+    did not take the lease and restored nothing. The value is the current epoch from the
+    answer (None if it gave none).
 
     `check_only` asks the worker about a lease it already holds and never lets it acquire one
     (`{"check_only": true}`): 200 serving, 503 still restoring, 409 WRONG_OWNER if it does not
@@ -221,9 +238,26 @@ def _adopt(
         return "ok", body["epoch"]
     if status == 409 and error_code(body) == "WRONG_OWNER":
         return "wrong_owner", None
+    if status == 409 and error_code(body) == "EPOCH_MISMATCH":
+        current = body.get("epoch")
+        valid = isinstance(current, int) and not isinstance(current, bool)
+        return "epoch_mismatch", current if valid else None
     if status == 503:
         return "restoring", f"HTTP 503 {error_code(body) or ''}".strip()
     return "failed", f"HTTP {status} {error_code(body) or ''}".strip()
+
+
+def _adopt_source(addr: str, tenant_id: str, from_epoch: int, timeout: float) -> tuple[str, Any]:
+    """A normal adopt to the source; on EPOCH_MISMATCH, once more at the epoch it reported.
+
+    Returns what `_adopt` returns, except that a final `epoch_mismatch` carries a description.
+    """
+    result, value = _adopt(addr, tenant_id, from_epoch, timeout)
+    if result == "epoch_mismatch" and value is not None and value > from_epoch:
+        result, value = _adopt(addr, tenant_id, value, timeout)
+    if result == "epoch_mismatch":
+        value = f"EPOCH_MISMATCH (epoch {value})"
+    return result, value
 
 
 def _finisher(event: dict, *, target_asked: bool, attempts: int = 0):
@@ -235,7 +269,7 @@ def _finisher(event: dict, *, target_asked: bool, attempts: int = 0):
         out = {**event, "outcome": outcome, "epoch": new_epoch, "detail": detail,
                "target_asked": target_asked, "reconcile_attempts": attempts,
                "reconcile_more": more}
-        stuck = outcome == ORPHANED or (outcome == ADOPT_PENDING and not more)
+        stuck = outcome in (ORPHANED, EPOCH_CHANGED) or (outcome == ADOPT_PENDING and not more)
         log = logger.error if stuck else logger.info
         log(json.dumps(out))
         return out
@@ -279,6 +313,8 @@ def move(event: dict) -> dict:
             return done(MOVED, value)
         if result == "wrong_owner":
             return done(OWNER_CHANGED, detail="another task acquired the tenant after the drain")
+        if result == "epoch_mismatch":
+            value = f"EPOCH_MISMATCH (epoch {value})"
         drain_detail = f"adopt on target: {value}"
 
     # 3. Give it back to the source (a no-op if the source never released). WRONG_OWNER here
@@ -299,9 +335,11 @@ def _recover(
 
     last, source_result = "no attempt", None
     while True:
-        result, value = _adopt(source, tenant_id, epoch, adopt_timeout)
+        result, value = _adopt_source(source, tenant_id, epoch, adopt_timeout)
         if result == "ok":
             return done(ROLLED_BACK, value, detail=detail)
+        if result == "epoch_mismatch":
+            return done(EPOCH_CHANGED, detail=f"{detail}; source adopt-back: {value}")
         last = "WRONG_OWNER" if result == "wrong_owner" else value
         source_result = result
         if _monotonic() + interval >= deadline:
@@ -319,9 +357,11 @@ def _recover(
         if target_result == "wrong_owner" and last == "WRONG_OWNER":
             # The target does not hold it (any more): its restore may have failed and released
             # the lease after the source's last ask. Give the source one more chance.
-            result, again = _adopt(source, tenant_id, epoch, adopt_timeout)
+            result, again = _adopt_source(source, tenant_id, epoch, adopt_timeout)
             if result == "ok":
                 return done(ROLLED_BACK, again, detail=detail)
+            if result == "epoch_mismatch":
+                return done(EPOCH_CHANGED, detail=f"{detail}; source adopt-back: {again}")
             last, source_result = ("WRONG_OWNER" if result == "wrong_owner" else again), result
         value = "WRONG_OWNER" if target_result == "wrong_owner" else value
     # A restore is still running (503), or an adopt got no reply (timeout, reset) and may have
@@ -360,9 +400,11 @@ def reconcile(event: dict) -> dict:
 
     # 1. The source. If the restore failed and released the lease, the source takes it back
     #    here. Asking the source first means a released target is never asked to restore again.
-    result, value = _adopt(source, tenant_id, epoch, adopt_timeout)
+    result, value = _adopt_source(source, tenant_id, epoch, adopt_timeout)
     if result == "ok":
         return done(ROLLED_BACK, value, detail=f"{detail}; reconciled: the source took it back")
+    if result == "epoch_mismatch":
+        return done(EPOCH_CHANGED, detail=f"{detail}; reconcile: source {value}")
     if result != "wrong_owner":
         return done(ADOPT_PENDING, detail=f"{detail}; reconcile: source {value}")
 
@@ -379,11 +421,13 @@ def reconcile(event: dict) -> dict:
 
     # 3. The target does not hold it. Either its restore failed and released the lease after
     #    step 1 (the source can take it back now), or a third task holds it.
-    result, value = _adopt(source, tenant_id, epoch, adopt_timeout)
+    result, value = _adopt_source(source, tenant_id, epoch, adopt_timeout)
     if result == "ok":
         return done(ROLLED_BACK, value, detail=f"{detail}; reconciled: the source took it back")
     if result == "wrong_owner":
         return done(OWNER_CHANGED, detail=f"{detail}; reconciled: another task owns it")
+    if result == "epoch_mismatch":
+        return done(EPOCH_CHANGED, detail=f"{detail}; reconcile: source {value}")
     return done(ADOPT_PENDING, detail=f"{detail}; reconcile: source {value}")
 
 
