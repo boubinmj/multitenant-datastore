@@ -37,7 +37,7 @@ stops the tenant at once.
 |---|---|---|---|
 | 0 | `LoadTenant`, `CheckTenant` | Consistent read of the tenants row. No row: fail `TenantNotFound`. `DELETED`: succeed (nothing to do). Any other status but `DELETING`: fail `TenantNotDeleting` (only the API starts a delete) | |
 | 1 | `ListWorkers` | Lambda `mtdb-dev-placement-assign` (CP-07): the live owner, then every running worker task. `NoWorkerAvailable` is not an error here: `NoWorkers` carries on with an empty list | |
-| 2 | `ReleaseOnWorkers` | Lambda `mtdb-dev-delete-release-tenant` (inside the worker VPC): `DELETE /tenants/{id}` on the owner and every running task (below) | worker: lease released, replication stopped, `.db` removed |
+| 2 | `ReleaseOnWorkers` | Lambda `mtdb-dev-delete-release-tenant` (inside the worker VPC): `DELETE /tenants/{id}` on the owner and every running task (below). **Fails closed:** unless the live owner confirms with `200`, the run stops here, before anything is deleted | worker: lease released, replication stopped, `.db` removed |
 | 3 | `DeleteBackups` | Lambda `mtdb-dev-delete-backups` (outside the VPC): lists and deletes everything under `tenants/{id}/` in the tenant bucket, every `gen-{epoch}/`. Loops (`BackupsGone?`) while a call stops early near its timeout | S3: tenant prefix emptied |
 | 4 | `HasKey?`, `ScheduleKeyDeletion` | If the row has `kms_key_arn` (CP-05), schedule the key's deletion in 7 days (the KMS minimum). If scheduling fails, `DescribeKey`: a key already `PendingDeletion` (a retried run) counts as done | KMS: key `PendingDeletion` |
 | 5 | `MarkDeleted` | `DELETING -> DELETED`, conditional on the status. A failed condition goes back to step 0 | tenants: `status` |
@@ -55,8 +55,10 @@ never reused, so the row stays as it is.
 | Error | Where | Handling |
 |---|---|---|
 | `NoWorkerAvailable` (no running task) | ListWorkers | not an error: nothing to release |
-| `WorkerUnavailable` (owner unreachable, timeout or 5xx) | ReleaseOnWorkers | 4 retries, 5 s, 10 s, 20 s, 40 s. A dead owner's lease lapses in 30 s and it drops off the next list |
-| unreachable task that is **not** the owner | ReleaseOnWorkers | logged in `skipped`; it holds no lease, its file is stale |
+| `WorkerUnavailable` (owner unreachable, timeout, truncated reply or 5xx) | ReleaseOnWorkers | 4 retries, 5 s, 10 s, 20 s, 40 s. A dead owner's lease lapses in 30 s and it drops off the next list |
+| `WorkerDeleteUnsupported` (the live owner answers `405`, or `404` with no error code: no endpoint) | ReleaseOnWorkers | no retry; fails the run before `DeleteBackups`. Tenant stays `DELETING`, backups and key untouched |
+| unreachable or truncated reply from a task that is **not** the owner | ReleaseOnWorkers | logged in `skipped`; it holds no lease, its file is stale |
+| `405` from a task that is **not** the owner | ReleaseOnWorkers | logged in `unsupported` and skipped (`REQUIRE_WORKER_DELETE = True` makes it fail instead) |
 | `TenantNotDeleting` (a worker reads another status) | ReleaseOnWorkers | fails the run: the row and the worker disagree |
 | `BackupDeleteFailed` (S3 refused some keys) | DeleteBackups | 3 retries, 5 s then 10 s then 20 s |
 | Lambda service errors | all Lambdas | CDK defaults |
@@ -89,12 +91,22 @@ Two more worker changes close the remaining gaps:
   the `DELETE` arrived can create the lease and file after step 2 has run.
 - The heartbeat should stop renewing a lease whose tenant is `DELETED`.
 
-**Until the endpoint ships:** a worker answers `405` (FastAPI: the path exists for `POST`), and
-`release_tenant` logs the task in `unsupported` and carries on, so the rest of the delete still
-works. The owner then keeps the lease and the file, and keeps renewing; its guard already refuses
-every statement (status is not `ACTIVE`), so it writes nothing new, but Litestream may still
-upload under `gen-{epoch}/` after step 3. Once the endpoint is deployed, set
-`REQUIRE_WORKER_DELETE = True` in `delete_workflow.py` so a worker without it fails the run.
+**Until the endpoint ships, deleting a placed tenant cannot finish.** The live owner answers
+`405` (FastAPI: the path exists for `POST` only), and `release_tenant` raises
+`WorkerDeleteUnsupported`. The run fails at step 2, before any backup, key or status is touched,
+because the owner may still hold the lease and the file and keep Litestream running; deleting the
+`tenants/{id}/` prefix under a live replicator would just get it written again. The tenant stays
+`DELETING`: the edge and the worker guards already refuse it, so it is out of service, just not
+cleaned up.
+
+Once the endpoint is deployed, the client's next `DELETE` starts the next attempt (`-r1`, ...)
+and finishes. Each failed attempt uses one of the API's 5 attempts (after that `500
+WORKFLOW_FAILED`), so don't retry a delete in a loop before the worker change ships.
+
+A tenant with **no live owner** (never placed, or its lease already released or lapsed) is not
+blocked: nobody replicates it, so a `405` from the other tasks is only logged in `unsupported`.
+Set `REQUIRE_WORKER_DELETE = True` in `delete_workflow.py` once every worker has the endpoint, so
+those fail too instead of leaving stale files.
 
 ## Cross-stack inputs (SSM)
 

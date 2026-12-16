@@ -375,3 +375,52 @@ def test_lost_race_on_mark_deleted_ends_as_already_deleted(aws, definition):
     result = _run(aws, _patched(definition, backups="DELETED"))
     assert result["status"] == "SUCCEEDED", result
     assert _tenant(aws)["status"] == "DELETED"
+
+
+def _s3_delete_backups(state, bucket, key):
+    """Stand-in for DeleteBackups that really deletes a backup object (moto S3)."""
+    return {
+        "Type": "Task",
+        "Resource": "arn:aws:states:::aws-sdk:s3:deleteObject",
+        "Parameters": {"Bucket": bucket, "Key": key},
+        "ResultSelector": {"deleted": 1, "done": True},
+        "ResultPath": state["ResultPath"],
+        "Next": state["Next"],
+    }
+
+
+def test_owner_that_cannot_confirm_cleanup_keeps_backups_and_key(aws, definition):
+    # The live owner has no DELETE endpoint (405), so release_tenant raises
+    # WorkerDeleteUnsupported (test_delete_lambdas.py). Here: the release step fails, and
+    # nothing after it may run.
+    bucket, key = "tenant-data", f"tenants/{TENANT}/gen-1/ltx/0000.ltx"
+    s3 = boto3.client("s3", region_name=REGION)
+    s3.create_bucket(Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": REGION})
+    s3.put_object(Bucket=bucket, Key=key, Body=b"x")
+    key_arn = aws["kms"].create_key()["KeyMetadata"]["Arn"]
+    _put_tenant(aws, kms_key_arn=key_arn)
+
+    d = _patched(definition, release="fail")
+    d["States"]["DeleteBackups"] = _s3_delete_backups(d["States"]["DeleteBackups"], bucket, key)
+    result = _run(aws, d)
+    assert result["status"] == "FAILED", result
+
+    assert _tenant(aws)["status"] == "DELETING"
+    assert s3.get_object(Bucket=bucket, Key=key)["Body"].read() == b"x"  # backups intact
+    assert _key_state(aws, key_arn) == "Enabled"
+
+
+def test_stand_in_really_deletes_backups_when_release_succeeds(aws, definition):
+    # Guards the test above: the same stand-in does delete when the run gets that far.
+    bucket, key = "tenant-data", f"tenants/{TENANT}/gen-1/ltx/0000.ltx"
+    s3 = boto3.client("s3", region_name=REGION)
+    s3.create_bucket(Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": REGION})
+    s3.put_object(Bucket=bucket, Key=key, Body=b"x")
+    _put_tenant(aws)
+
+    d = _patched(definition)
+    d["States"]["DeleteBackups"] = _s3_delete_backups(d["States"]["DeleteBackups"], bucket, key)
+    result = _run(aws, d)
+    assert result["status"] == "SUCCEEDED", result
+    assert s3.list_objects_v2(Bucket=bucket).get("KeyCount", 0) == 0
+    assert _tenant(aws)["status"] == "DELETED"

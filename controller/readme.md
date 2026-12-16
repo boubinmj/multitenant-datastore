@@ -13,7 +13,8 @@ CDK app in `controller/infra` (stack `ControlPlaneStack`, us-east-2).
   [docs/interfaces/provision-workflow.md](../docs/interfaces/provision-workflow.md).
   Code in `infra/control_plane/provision_workflow.py` and `infra/lambdas/provision/`.
 - CP-06 delete workflow (`mtdb-dev-delete-tenant`): drop the tenant on the workers
-  (`DELETE /tenants/{id}`, not built on the workers yet), delete `tenants/{id}/` in S3, schedule
+  (`DELETE /tenants/{id}`, not built on the workers yet: until it is, a delete stops there with
+  the tenant still DELETING and its backups intact), delete `tenants/{id}/` in S3, schedule
   the KMS key for deletion, DELETED. Steps, the worker contract and how suspend works in
   [docs/interfaces/delete-workflow.md](../docs/interfaces/delete-workflow.md).
   Code in `infra/control_plane/delete_workflow.py` and `infra/lambdas/delete/`.

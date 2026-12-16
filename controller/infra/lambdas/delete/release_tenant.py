@@ -14,12 +14,17 @@ it. Contract: docs/interfaces/delete-workflow.md ("Worker endpoint").
 Answers:
 - 200: the task dropped whatever it had for the tenant (possibly nothing). Done.
 - 405, or 404 without an error code: the worker has no DELETE endpoint yet (FastAPI answers
-  405 because POST exists on the same path). Logged and recorded in `unsupported`. With
-  REQUIRE_WORKER_DELETE=true this fails the step instead (WorkerDeleteUnsupported).
+  405 because POST exists on the same path).
+  - From the live owner: WorkerDeleteUnsupported, always (fail closed). The owner may still hold
+    the lease, the file and a running replicator that would upload into the prefix after
+    DeleteBackups emptied it, so the run must stop before any backup is deleted. The tenant stays
+    DELETING until the workers have the endpoint and the delete is retried.
+  - From any other task: it holds no lease and replicates nothing, so it is recorded in
+    `unsupported` and the step carries on, unless REQUIRE_WORKER_DELETE=true.
 - 409 TENANT_NOT_DELETING: the worker saw a status other than DELETING / DELETED. Fails the step
   (TenantNotDeleting): the workflow only runs for DELETING tenants, so the row and the worker
   disagree and a person should look.
-- anything else (timeout, refused, 5xx): if that task is the live owner, WorkerUnavailable (the
+- anything else (timeout, refused, truncated reply, 5xx): if that task is the live owner, WorkerUnavailable (the
   workflow retries). A non-owner is only recorded in `skipped`: it holds no lease, its leftover
   file is stale, and the worker must not re-open a deleted tenant's file (delete-workflow.md).
 
@@ -27,11 +32,13 @@ Output: {"released": [...], "unsupported": [...], "skipped": [...]}
 
 Environment:
     WORKER_TIMEOUT_SECONDS   per-request timeout (default 10)
-    REQUIRE_WORKER_DELETE    "true" to fail when a worker has no DELETE endpoint (default false)
+    REQUIRE_WORKER_DELETE    "true" to fail also when a NON-owner has no DELETE endpoint
+                             (default false; the owner lacking it always fails the step)
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -53,7 +60,7 @@ class WorkerUnavailable(Exception):
 
 
 class WorkerDeleteUnsupported(Exception):
-    """A worker has no DELETE /tenants/{id} and REQUIRE_WORKER_DELETE is on."""
+    """The live owner (or, with REQUIRE_WORKER_DELETE, any task) has no DELETE /tenants/{id}."""
 
 
 class TenantNotDeleting(Exception):
@@ -117,7 +124,9 @@ def lambda_handler(event: dict, _context: Any = None) -> dict:
     for addr in addresses:
         try:
             status, body = delete(f"http://{addr}/tenants/{tenant_id}", timeout)
-        except (OSError, urllib.error.URLError) as e:
+        # HTTPException: a truncated reply (IncompleteRead) or a garbled one, from resp.read()
+        # or e.read(). Not an answer we can trust, so treat it like no answer at all.
+        except (OSError, urllib.error.URLError, http.client.HTTPException) as e:
             status, body, code = None, b"", str(e)
         else:
             code = _error_code(body)
@@ -127,6 +136,12 @@ def lambda_handler(event: dict, _context: Any = None) -> dict:
         if status == 200:
             released.append(addr)
         elif status == 405 or (status == 404 and code is None):
+            if addr == owner:
+                # Fail closed: nothing after this step may run while the owner may still write.
+                raise WorkerDeleteUnsupported(
+                    f"live owner {addr} of {tenant_id} has no DELETE /tenants/{{id}}; "
+                    "backups are left in place"
+                )
             unsupported.append(addr)
         elif status == 409 and code == "TENANT_NOT_DELETING":
             raise TenantNotDeleting(f"{addr} refused to drop {tenant_id}: not DELETING")
@@ -139,8 +154,8 @@ def lambda_handler(event: dict, _context: Any = None) -> dict:
         raise WorkerUnavailable(f"owner of {tenant_id} did not drop it: {owner_failed}")
     if unsupported:
         logger.warning(json.dumps({"tenant_id": tenant_id, "unsupported": unsupported,
-                                   "note": "worker has no DELETE /tenants/{id}; lease and "
-                                           "local file are left on it"}))
+                                   "note": "non-owner has no DELETE /tenants/{id}; its stale "
+                                           "local file is left on it"}))
         if require:
             raise WorkerDeleteUnsupported(f"no DELETE /tenants/{{id}} on {unsupported}")
     return {"released": released, "unsupported": unsupported, "skipped": skipped}

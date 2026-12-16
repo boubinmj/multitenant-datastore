@@ -21,8 +21,10 @@ DELETING and removed the tenant's usage plan and API key before it starts the ru
    worker task. No running task (NoWorkerAvailable): nothing to release, carry on.
 2. ReleaseOnWorkers: `release_tenant` (inside the worker VPC) sends `DELETE /tenants/{id}` to each
    task, so the owner releases its lease and stops replicating, and stale files are removed.
-   The worker endpoint is not built yet (docs/interfaces/delete-workflow.md has the contract);
-   until it is, the step logs the tasks that lack it and carries on (REQUIRE_WORKER_DELETE).
+   The worker endpoint is not built yet (docs/interfaces/delete-workflow.md has the contract).
+   Fail closed: if the live owner can't confirm it dropped the tenant (no endpoint, unreachable
+   after the retries), the run fails HERE, before any backup is deleted, and the tenant stays
+   DELETING. So until the workers have the endpoint, deleting a placed tenant cannot finish.
 3. DeleteBackups: `delete_backups` (outside the VPC) removes `tenants/{id}/` from the tenant
    bucket, looping while there is more than one call's worth.
 4. ScheduleKeyDeletion: the per-tenant KMS key from CP-05 (7 days, the KMS minimum). The ARN stays
@@ -71,8 +73,9 @@ TENANT_BUCKET_NAME_PARAMETER = "/mtdb/dev/worker-cluster/tenant-bucket-name"
 # storage_layout.TENANTS_PREFIX in the worker cluster.
 TENANTS_PREFIX = "tenants/"
 
-# Until the workers have DELETE /tenants/{id} (owned by the cluster), a worker without it is
-# logged and skipped. Turn on once it ships, so a missing endpoint fails the run instead.
+# The live owner lacking DELETE /tenants/{id} always fails the run (release_tenant.py). This flag
+# is about the OTHER tasks, which hold no lease: off, one without the endpoint is logged and
+# skipped (its stale file stays). Turn on once every worker has it.
 REQUIRE_WORKER_DELETE = False
 WORKER_TIMEOUT_SECONDS = 10
 

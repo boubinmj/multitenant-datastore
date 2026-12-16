@@ -54,6 +54,42 @@ def _worker(status, body):
     return server, f"127.0.0.1:{server.server_address[1]}", calls
 
 
+def _truncated_worker(status):
+    """A fake worker that promises a longer body than it sends, then hangs up (IncompleteRead)."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_DELETE(self):  # noqa: N802
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b'{"tenant')
+            self.wfile.flush()
+            self.close_connection = True
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"127.0.0.1:{server.server_address[1]}"
+
+
+@pytest.fixture
+def truncated():
+    servers = []
+
+    def start(status):
+        server, addr = _truncated_worker(status)
+        servers.append(server)
+        return addr
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
 @pytest.fixture
 def workers(monkeypatch):
     monkeypatch.setenv("WORKER_TIMEOUT_SECONDS", "2")
@@ -109,12 +145,39 @@ def test_no_workers_is_nothing_to_do():
     assert out == {"released": [], "unsupported": [], "skipped": []}
 
 
-def test_worker_without_delete_endpoint_is_logged_and_skipped(workers):
+def test_owner_without_delete_endpoint_fails_closed(workers):
+    # The owner may still hold the lease and replicate: never let the run reach DeleteBackups.
+    owner, _ = workers(*NO_ENDPOINT)
+    with pytest.raises(release_tenant.WorkerDeleteUnsupported):
+        release_tenant.lambda_handler(
+            {"tenant_id": TENANT, "candidates": [owner], "current_owner": owner}
+        )
+
+
+def test_non_owner_without_delete_endpoint_is_logged_and_skipped(workers):
+    owner, _ = workers(*OK)
+    other, _ = workers(*NO_ENDPOINT)
+    out = release_tenant.lambda_handler(
+        {"tenant_id": TENANT, "candidates": [owner, other], "current_owner": owner}
+    )
+    assert out == {"released": [owner], "unsupported": [other], "skipped": []}
+
+
+def test_no_owner_and_no_endpoint_is_tolerated(workers):
+    # No live lease anywhere (released, or lapsed): nobody is replicating the tenant.
     addr, _ = workers(*NO_ENDPOINT)
     out = release_tenant.lambda_handler(
-        {"tenant_id": TENANT, "candidates": [addr], "current_owner": addr}
+        {"tenant_id": TENANT, "candidates": [addr], "current_owner": None}
     )
     assert out == {"released": [], "unsupported": [addr], "skipped": []}
+
+
+def test_owner_404_without_error_code_also_fails_closed(workers):
+    owner, _ = workers(404, {"detail": "Not Found"})
+    with pytest.raises(release_tenant.WorkerDeleteUnsupported):
+        release_tenant.lambda_handler(
+            {"tenant_id": TENANT, "candidates": [owner], "current_owner": owner}
+        )
 
 
 def test_404_without_error_code_also_means_no_endpoint(workers):
@@ -125,12 +188,12 @@ def test_404_without_error_code_also_means_no_endpoint(workers):
     assert out["unsupported"] == [addr]
 
 
-def test_missing_endpoint_fails_when_required(workers, monkeypatch):
+def test_non_owner_missing_endpoint_fails_when_required(workers, monkeypatch):
     monkeypatch.setenv("REQUIRE_WORKER_DELETE", "true")
     addr, _ = workers(*NO_ENDPOINT)
     with pytest.raises(release_tenant.WorkerDeleteUnsupported):
         release_tenant.lambda_handler(
-            {"tenant_id": TENANT, "candidates": [addr], "current_owner": addr}
+            {"tenant_id": TENANT, "candidates": [addr], "current_owner": None}
         )
 
 
@@ -273,3 +336,24 @@ def test_s3_errors_fail_the_step(bucket, monkeypatch):
 def test_backups_rejects_bad_tenant_id(bucket, tenant_id):
     with pytest.raises(delete_backups.InvalidInput):
         delete_backups.lambda_handler({"tenant_id": tenant_id})
+
+
+# A truncated reply (http.client.IncompleteRead, not an OSError) from resp.read() on a 200 or
+# from e.read() on an error status is treated like no answer: owner retries, non-owner skipped.
+@pytest.mark.parametrize("status", [200, 500])
+def test_truncated_reply_from_owner_is_retryable(truncated, status):
+    owner = truncated(status)
+    with pytest.raises(release_tenant.WorkerUnavailable):
+        release_tenant.lambda_handler(
+            {"tenant_id": TENANT, "candidates": [owner], "current_owner": owner}
+        )
+
+
+@pytest.mark.parametrize("status", [200, 500])
+def test_truncated_reply_from_non_owner_is_skipped(workers, truncated, status):
+    owner, _ = workers(*OK)
+    other = truncated(status)
+    out = release_tenant.lambda_handler(
+        {"tenant_id": TENANT, "candidates": [owner, other], "current_owner": owner}
+    )
+    assert out == {"released": [owner], "unsupported": [], "skipped": [other]}
