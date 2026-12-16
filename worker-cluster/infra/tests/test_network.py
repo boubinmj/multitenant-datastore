@@ -37,9 +37,12 @@ def test_no_internet_access(template):
     template.resource_count_is("AWS::EC2::NatGateway", 0)
 
 
-def test_only_the_five_agreed_endpoints(template):
-    template.resource_count_is("AWS::EC2::VPCEndpoint", 5)
+def test_only_the_six_agreed_endpoints(template):
+    # S3 + DynamoDB gateways; ECR API, ECR Docker, Logs, X-Ray (CL-14) interfaces.
+    template.resource_count_is("AWS::EC2::VPCEndpoint", 6)
     interface = template.find_resources(
         "AWS::EC2::VPCEndpoint", {"Properties": {"VpcEndpointType": "Interface"}}
     )
-    assert len(interface) == 3
+    assert len(interface) == 4
+    services = repr([e["Properties"]["ServiceName"] for e in interface.values()])
+    assert "xray" in services

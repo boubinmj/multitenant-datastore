@@ -20,7 +20,8 @@ class WorkerNetwork(Construct):
 
     - Gateway endpoints (free): S3, DynamoDB.
       S3 is also required for ECR image pulls, because ECR stores image layers in S3.
-    - Interface endpoints (~$7/month each): ECR API, ECR Docker registry, CloudWatch Logs.
+    - Interface endpoints (~$7/month each): ECR API, ECR Docker registry, CloudWatch Logs,
+      and X-Ray (CL-14 tracing).
     """
 
     def __init__(self, scope: Construct, construct_id: str, *, cidr: str = "10.0.0.0/16") -> None:
@@ -80,6 +81,8 @@ class WorkerNetwork(Construct):
             "EcrApiEndpoint": ec2.InterfaceVpcEndpointAwsService.ECR,
             "EcrDockerEndpoint": ec2.InterfaceVpcEndpointAwsService.ECR_DOCKER,
             "LogsEndpoint": ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS,
+            # CL-14: the X-Ray daemon sidecars send traces here.
+            "XRayEndpoint": ec2.InterfaceVpcEndpointAwsService.XRAY,
         }
         for endpoint_id, service in interface_endpoints.items():
             self.vpc.add_interface_endpoint(

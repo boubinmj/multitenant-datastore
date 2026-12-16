@@ -52,20 +52,22 @@ def test_container_gets_the_control_plane_table_names(template):
     template.has_resource_properties(
         "AWS::ECS::TaskDefinition",
         {
-            "ContainerDefinitions": [
-                Match.object_like(
-                    {
-                        "Environment": Match.array_with(
-                            [
-                                {"Name": "PLACEMENT_TABLE_NAME", "Value": PLACEMENT_TABLE_NAME},
-                                Match.object_like({"Name": "PLACEMENT_TABLE_REGION"}),
-                                {"Name": "TENANTS_TABLE_NAME", "Value": TENANTS_TABLE_NAME},
-                                Match.object_like({"Name": "TENANTS_TABLE_REGION"}),
-                            ]
-                        )
-                    }
-                )
-            ]
+            "ContainerDefinitions": Match.array_with(
+                [
+                    Match.object_like(
+                        {
+                            "Environment": Match.array_with(
+                                [
+                                    {"Name": "PLACEMENT_TABLE_NAME", "Value": PLACEMENT_TABLE_NAME},
+                                    Match.object_like({"Name": "PLACEMENT_TABLE_REGION"}),
+                                    {"Name": "TENANTS_TABLE_NAME", "Value": TENANTS_TABLE_NAME},
+                                    Match.object_like({"Name": "TENANTS_TABLE_REGION"}),
+                                ]
+                            )
+                        }
+                    )
+                ]
+            )
         },
     )
 

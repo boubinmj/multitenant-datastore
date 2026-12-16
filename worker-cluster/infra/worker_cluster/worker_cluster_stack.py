@@ -5,6 +5,7 @@ from constructs import Construct
 
 from worker_cluster.backup_verifier import BackupVerifier
 from worker_cluster.compute import WorkerService
+from worker_cluster.dashboard import TenantDashboard
 from worker_cluster.network import WorkerNetwork
 from worker_cluster.router import LISTENER_PORT, TenantRouter
 from worker_cluster.storage import TenantStorage
@@ -62,6 +63,18 @@ class WorkerClusterStack(Stack):
             image=self.workers.image,
             bucket=self.storage.bucket,
         )
+        # CL-14: per-tenant metrics (EMF, from the worker and router logs) in one place.
+        self.dashboard = TenantDashboard(self, "Observability")
+        CfnOutput(
+            self,
+            "DashboardUrl",
+            value=(
+                f"https://{self.region}.console.aws.amazon.com/cloudwatch/home"
+                f"?region={self.region}#dashboards/dashboard/"
+                f"{self.dashboard.dashboard.dashboard_name}"
+            ),
+        )
+
         CfnOutput(
             self,
             "RunBackupVerifier",

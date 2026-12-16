@@ -302,6 +302,25 @@ class Replicator:
         )
         return generation
 
+    def replication_lag(
+        self, lease: Lease, last_write: float | None, now: float | None = None
+    ) -> float:
+        """Seconds the newest local write (Unix time) has waited for upload to the lease's
+        generation; 0 once an upload at or after it exists. S3 times are whole seconds, so an
+        upload within a second of the write counts as covering it."""
+        if last_write is None:
+            return 0.0
+        now = time.time() if now is None else now
+        try:
+            _, last_upload = generation_span(
+                self._s3, self.config.bucket, lease.tenant_id, lease.epoch
+            )
+        except RestoreFailed:  # nothing uploaded to this generation yet
+            return max(0.0, now - last_write)
+        if last_upload.timestamp() + 1 >= last_write:
+            return 0.0
+        return max(0.0, now - last_write)
+
     # ---- lifecycle --------------------------------------------------------------
 
     def start(self, lease: Lease) -> None:

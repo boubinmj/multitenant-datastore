@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from fastapi import Depends, FastAPI, Request, Response
 from starlette.concurrency import run_in_threadpool
 
+from app import metrics, tracing
 from app.errors import REQUEST_ID_HEADER, api_error, install_error_handlers, request_id
 from app.main import TENANT_ID
 from app.placement import PlacementClient, get_placement_client
@@ -127,6 +128,20 @@ def route(
     rid: str,
     placement: PlacementClient,
     forwarder: HttpForwarder,
+    trace_header: str | None = None,
+) -> Response:
+    with tracing.segment(
+        "tenant-router", trace_header, url=f"/tenants/{tenant_id}/execute", tenant_id=tenant_id
+    ):
+        return _route(tenant_id, body, rid, placement, forwarder)
+
+
+def _route(
+    tenant_id: str,
+    body: bytes,
+    rid: str,
+    placement: PlacementClient,
+    forwarder: HttpForwarder,
 ) -> Response:
     path = f"/tenants/{tenant_id}/execute"
     headers = {"Content-Type": "application/json", REQUEST_ID_HEADER: rid}
@@ -149,7 +164,12 @@ def route(
             continue
 
         try:
-            upstream = forwarder.post(lease.owner_addr, path, body, headers)
+            with tracing.subsegment("tenant-worker", namespace="remote"):
+                trace = tracing.downstream_header()
+                upstream = forwarder.post(
+                    lease.owner_addr, path, body,
+                    {**headers, tracing.TRACE_HEADER: trace} if trace else headers,
+                )
         except NotDelivered as exc:
             log.warning("worker unreachable for %s: %s", tenant_id, exc)
             continue
@@ -184,6 +204,7 @@ def route(
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     get_placement_client()  # fail at startup if the placement table isn't configured
+    tracing.init("tenant-router")
     yield
 
 
@@ -212,7 +233,20 @@ async def execute(
         raise api_error(400, "TENANT_MISMATCH", f"{TENANT_HEADER} does not match the path")
 
     body = await request.body()
-    # Blocking DynamoDB and HTTP calls: keep them off the event loop.
-    return await run_in_threadpool(
-        route, tenant_id, body, request_id(request), placement, forwarder
-    )
+    started = time.monotonic()
+    status = 500
+    try:
+        # Blocking DynamoDB and HTTP calls: keep them off the event loop.
+        response = await run_in_threadpool(
+            route, tenant_id, body, request_id(request), placement, forwarder,
+            request.headers.get(tracing.TRACE_HEADER),
+        )
+        status = response.status_code
+        return response
+    except Exception as exc:
+        status = getattr(exc, "status_code", 500)
+        raise
+    finally:
+        # Only for a valid tenant ID: dimensions must never come from arbitrary input.
+        metrics.emit("mtdb/router", {"TenantId": tenant_id},
+                     metrics.request_values(status, started), status=status)
