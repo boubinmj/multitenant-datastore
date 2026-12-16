@@ -26,8 +26,9 @@ Outcomes (the step never raises for a worker answer, so one bad move doesn't sto
   tenant back (adopt is idempotent, so a source that never released keeps its lease). If the
   source answers WRONG_OWNER, the target may still be restoring and holding the lease (its
   adopt timed out), so the source is asked again every ROLLBACK_INTERVAL_SECONDS for up to
-  ROLLBACK_WINDOW_SECONDS. Then the target is asked once more: if it answers 200 it finished
-  late and the outcome is `moved`.
+  ROLLBACK_WINDOW_SECONDS. Then the target is probed once with a check-only adopt (it never
+  acquires): if it answers 200 it finished late and the outcome is `moved`. If it does not hold
+  the lease, the source is asked once more (the target may just have released it).
 - `adopt_pending`: after that wait a restore is still running (the target, or the source on
   its adopt-back, answered 503), or that last adopt got no reply (a timeout, or the connection
   reset or dropped after the request went out: it may have taken the lease and started a
@@ -38,10 +39,13 @@ Outcomes (the step never raises for a worker answer, so one bad move doesn't sto
   adopt got an error answer or was never sent, e.g. connection refused). The tenant
   has no owner until failover / the orphan sweep (CP-08, CP-09) places it. Logged at ERROR.
 
-Reconcile (input has "outcome": "adopt_pending"): ask the source to take the tenant back first,
-so a target that released after a failed restore is never asked to restore again. 200 means
-`rolled_back`. If the source answers WRONG_OWNER, ask the target (if it was asked to adopt):
-200 means `moved`, 409 WRONG_OWNER means a third task owns it (`owner_changed`). A 503, a timeout
+Reconcile (input has "outcome": "adopt_pending"): ask the source to take the tenant back first.
+200 means `rolled_back`. If the source answers WRONG_OWNER, probe the target (if it was asked
+to adopt) with a check-only adopt, which never acquires: 200 means `moved`. If the target does
+not hold the lease either (409), its restore may just have failed and released it, so ask the
+source once more: 200 is `rolled_back`, WRONG_OWNER means a third task owns it
+(`owner_changed`). After the first adopt the target is only ever probed check-only, so a
+target that released after a failed restore is never made to restore again. A 503, a timeout
 or a reset from either keeps it `adopt_pending`.
 
 Input:  {"tenant_id", "from_addr", "from_task", "from_epoch", "to_addr"}  (one planned move),
@@ -186,9 +190,17 @@ def _check(event: dict) -> None:
         raise InvalidInput(f"invalid from_epoch: {epoch!r}")
 
 
-def _adopt(addr: str, tenant_id: str, from_epoch: int, timeout: float) -> tuple[str, Any]:
+def _adopt(
+    addr: str, tenant_id: str, from_epoch: int, timeout: float, *, check_only: bool = False
+) -> tuple[str, Any]:
     """('ok', epoch) | ('wrong_owner', None) | ('restoring', reason) | ('no_reply', reason)
     | ('failed', reason).
+
+    `check_only` asks the worker about a lease it already holds and never lets it acquire one
+    (`{"check_only": true}`): 200 serving, 503 still restoring, 409 WRONG_OWNER if it does not
+    hold the lease. The controller probes the target this way after the first adopt, so a
+    target whose restore failed and released the lease is never made to acquire and restore
+    again (the rollback goes to the source).
 
     503 is the worker contract's answer to a repeat adopt while this task's restore of the
     tenant is still running: it holds the lease, but is not serving yet. `no_reply` (timeout,
@@ -196,10 +208,11 @@ def _adopt(addr: str, tenant_id: str, from_epoch: int, timeout: float) -> tuple[
     the worker may hold the lease, and this very adopt may have started a restore. Only
     `failed` (an error answer, or the request never sent, e.g. refused) says it did not adopt.
     """
+    request = {"from_epoch": from_epoch}
+    if check_only:
+        request["check_only"] = True
     try:
-        status, body = post_json(
-            f"http://{addr}/tenants/{tenant_id}/adopt", {"from_epoch": from_epoch}, timeout
-        )
+        status, body = post_json(f"http://{addr}/tenants/{tenant_id}/adopt", request, timeout)
     except NoAnswer as e:
         if e.maybe_received:
             return "no_reply", f"no reply: {e}"
@@ -295,14 +308,22 @@ def _recover(
             break
         _sleep(interval)
 
-    # The window is over. If the target was asked to adopt, its adopt is idempotent, so asking
-    # again tells us its final state: 200 means it finished restoring and owns the tenant.
-    # (If the drain got no answer the target was never asked: don't start a takeover here.)
+    # The window is over. If the target was asked to adopt, a check-only probe tells us its
+    # state without letting it acquire again: 200 means it finished restoring and owns the
+    # tenant. (If the drain got no answer the target was never asked: don't start a takeover.)
     value, target_result = "not asked", None
     if target_asked:
-        target_result, value = _adopt(target, tenant_id, epoch, adopt_timeout)
+        target_result, value = _adopt(target, tenant_id, epoch, adopt_timeout, check_only=True)
         if target_result == "ok":
             return done(MOVED, value, detail=f"{detail}; the target finished adopting late")
+        if target_result == "wrong_owner" and last == "WRONG_OWNER":
+            # The target does not hold it (any more): its restore may have failed and released
+            # the lease after the source's last ask. Give the source one more chance.
+            result, again = _adopt(source, tenant_id, epoch, adopt_timeout)
+            if result == "ok":
+                return done(ROLLED_BACK, again, detail=detail)
+            last, source_result = ("WRONG_OWNER" if result == "wrong_owner" else again), result
+        value = "WRONG_OWNER" if target_result == "wrong_owner" else value
     # A restore is still running (503), or an adopt got no reply (timeout, reset) and may have
     # taken the lease and started one. It may yet succeed (moved) or fail and release the lease (then the source
     # must take the tenant back): don't call it orphaned. The workflow reconciles later.
@@ -346,14 +367,24 @@ def reconcile(event: dict) -> dict:
         return done(ADOPT_PENDING, detail=f"{detail}; reconcile: source {value}")
 
     # 2. Someone holds the lease: the target, finished or still restoring, or a third task.
+    #    Check-only: if the target released the lease since step 1, this must not make it
+    #    acquire and restore again.
     if not target_asked:
         return done(ADOPT_PENDING, detail=f"{detail}; reconcile: source WRONG_OWNER")
-    result, value = _adopt(target, tenant_id, epoch, adopt_timeout)
+    result, value = _adopt(target, tenant_id, epoch, adopt_timeout, check_only=True)
     if result == "ok":
         return done(MOVED, value, detail=f"{detail}; reconciled: the target is serving")
+    if result != "wrong_owner":
+        return done(ADOPT_PENDING, detail=f"{detail}; reconcile: target {value}")
+
+    # 3. The target does not hold it. Either its restore failed and released the lease after
+    #    step 1 (the source can take it back now), or a third task holds it.
+    result, value = _adopt(source, tenant_id, epoch, adopt_timeout)
+    if result == "ok":
+        return done(ROLLED_BACK, value, detail=f"{detail}; reconciled: the source took it back")
     if result == "wrong_owner":
         return done(OWNER_CHANGED, detail=f"{detail}; reconciled: another task owns it")
-    return done(ADOPT_PENDING, detail=f"{detail}; reconcile: target {value}")
+    return done(ADOPT_PENDING, detail=f"{detail}; reconcile: source {value}")
 
 
 _OUTPUT_KEYS = ("outcome", "epoch", "detail", "target_asked", "reconcile_attempts",

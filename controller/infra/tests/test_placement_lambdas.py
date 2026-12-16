@@ -574,6 +574,8 @@ class World:
         self.epoch = EPOCH
         self.target_since = None
         self.calls = []
+        self.acquires = []  # (time, worker) for every lease acquire
+        self.after_call = None  # optional hook, run after each call is answered
 
     def _settle(self):
         """Apply the target's restore result once its time is up."""
@@ -585,6 +587,13 @@ class World:
                 # "ok": keeps the lease
 
     def post(self, url, body, timeout):
+        try:
+            return self._post(url, body, timeout)
+        finally:
+            if self.after_call:
+                self.after_call(url, body)
+
+    def _post(self, url, body, timeout):
         self._settle()
         worker = "source" if "10.0.0.1" in url else "target"
         path = "/" + url.split("/", 3)[3]
@@ -597,10 +606,12 @@ class World:
             if worker == "target" and self.target_since is not None:
                 return 503, {"error": {"code": "RESTORE_IN_PROGRESS"}}
             return 200, {"epoch": self.epoch}  # idempotent
-        if self.holder is not None:
+        if self.holder is not None or body.get("check_only"):
+            # check_only never acquires: "I don't hold it" is WRONG_OWNER.
             return 409, {"error": {"code": "WRONG_OWNER"}}
         self.epoch += 1
         self.holder = worker
+        self.acquires.append((self.clock.now, worker))
         if worker == "target":
             self.target_since = self.clock.now
             if self.restore_seconds > timeout:
@@ -1020,3 +1031,64 @@ def test_reconcile_reset_mid_response_stays_pending(worker, dropping, who):
     assert out["outcome"] == move_tenant.ADOPT_PENDING
     assert out["reconcile_attempts"] == 1
     assert "no reply" in out["detail"]
+
+
+# ---- move_tenant: the controller never makes a released target restore again --------------
+
+
+def test_reconcile_never_reacquires_on_a_target_that_just_released(clock, monkeypatch):
+    # Reconcile asks the source while the target still holds the lease (WRONG_OWNER). Right
+    # after that answer the target's restore fails and it releases the lease. The probe of the
+    # target must not acquire it again; the source takes the tenant back instead.
+    world = World(clock, restore_seconds=10_000, outcome="fail")
+    out = _move_in(world, monkeypatch)
+    assert out["outcome"] == move_tenant.ADOPT_PENDING
+    assert world.acquires == [(0, "target")]
+
+    clock.now = world.target_since + world.restore_seconds - 1
+
+    def fail_restore_after_the_source_answers(url, body):
+        if "10.0.0.1" in url and world.holder == "target":
+            clock.sleep(1)  # the restore fails now, before the controller asks the target
+
+    world.after_call = fail_restore_after_the_source_answers
+    calls_before = len(world.calls)
+    done = _reconcile_in(world, monkeypatch, out)
+
+    assert done["outcome"] == move_tenant.ROLLED_BACK
+    assert world.holder == "source"
+    assert [w for _, w in world.acquires] == ["target", "source"]  # never the target again
+    assert done["epoch"] == world.epoch == EPOCH + 2
+    assert [w for _, w, _ in world.calls[calls_before:]] == ["source", "target", "source"]
+
+
+def test_final_probe_never_reacquires_on_a_target_that_just_released(clock, monkeypatch):
+    # The same race at the end of the rollback window: the source's last ask gets WRONG_OWNER,
+    # then the target's restore fails and releases before the final probe.
+    world = World(clock, restore_seconds=10_000, outcome="fail")
+
+    def release_after_the_last_source_ask(url, body):
+        if "10.0.0.1" in url and url.endswith("/adopt") and clock.now >= 170:
+            world.restore_seconds = 0  # the restore fails at the next look
+
+    world.after_call = release_after_the_last_source_ask
+    out = _move_in(world, monkeypatch)
+    assert out["outcome"] == move_tenant.ROLLED_BACK
+    assert world.holder == "source"
+    assert [w for _, w in world.acquires] == ["target", "source"]
+
+
+def test_target_probes_after_the_first_adopt_are_check_only(worker):
+    source = worker({DRAIN: RELEASED, ADOPT: WRONG})
+    target = worker({ADOPT: lambda body: (
+        (503, {"error": {"code": "RESTORE_IN_PROGRESS"}}) if body.get("check_only")
+        else (500, {"error": {"code": "RESTORE_FAILED"}})
+    )})
+    out = _move(source.addr, target.addr)
+    assert out["outcome"] == move_tenant.ADOPT_PENDING
+    assert target.calls[0] == (ADOPT, {"from_epoch": EPOCH})
+    assert target.calls[1:] == [(ADOPT, {"from_epoch": EPOCH, "check_only": True})]
+
+    move_tenant.lambda_handler(out)
+    assert target.calls[-1] == (ADOPT, {"from_epoch": EPOCH, "check_only": True})
+    assert all(body == {"from_epoch": EPOCH} for _, body in source.calls[1:])

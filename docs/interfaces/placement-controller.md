@@ -89,21 +89,27 @@ The plan gives `{"tenant_id", "from_addr", "from_task", "from_epoch", "to_addr"}
 4. If the source answers `409 WRONG_OWNER` here, that is **not yet final**. A target whose adopt
    timed out may still be restoring while holding the lease, and may fail later and release it.
    So the controller asks the source again every 10 s for up to 180 s. When the window ends, it
-   sends the target one more `adopt` (only if the target was asked in step 2): `200` means the
-   target finished late and owns the tenant (`moved`). `503` means its restore is **still
-   running**. **No reply** (a timeout, or the connection reset or dropped after the request
-   went out) means nobody knows: the target may hold the lease, or that last `adopt` may
-   itself have taken it and started a restore. Both make the move `adopt_pending`, not
+   probes the target with a **check-only** `adopt` (`{"from_epoch": e, "check_only": true}`,
+   only if the target was asked in step 2). It never acquires, so a target that released after
+   a failed restore is not made to restore again. `200` means the target finished late and
+   owns the tenant (`moved`). `409 WRONG_OWNER` means it does not hold the lease (it may just
+   have released it), so the source is asked once more and takes it back if it can
+   (`rolled_back`). `503` means its restore is **still running**. **No reply** (a timeout, or
+   the connection reset or dropped after the request went out) means nobody knows: the target
+   may hold the lease, or the adopt from step 2 may still be restoring. Both make the move `adopt_pending`, not
    `orphaned` (the same if the source's last adopt-back answered `503` or got no reply).
    Only an error answer, or a request that was never sent (connection refused, host
    unreachable), from both ends it as `orphaned`.
 5. **Reconcile** an `adopt_pending` move: the workflow waits 30 s and calls the Lambda again
    with the pending output, up to 20 times (about 10 minutes). Each call sends `adopt` to the
    **source first**: `200` means the target's restore failed and released the lease, and the
-   source took the tenant back (`rolled_back`). Asking the source first means a target that
-   released is never asked to restore again. If the source answers `409 WRONG_OWNER`, the
-   **target** is asked: `200` is `moved`, `409 WRONG_OWNER` is `owner_changed` (a third task
-   holds it), and `503`, no reply or no connection stays `adopt_pending`. When the attempts run out it stays
+   source took the tenant back (`rolled_back`). If the source answers `409 WRONG_OWNER`, the
+   **target** gets a check-only `adopt`: `200` is `moved`; `409 WRONG_OWNER` means it does
+   not hold the lease (its restore may have failed and released it after the source's answer),
+   so the **source** is asked once more: `200` is `rolled_back`, `409 WRONG_OWNER` is
+   `owner_changed` (a third task holds it). `503`, no reply or no connection stays
+   `adopt_pending`. After step 2 the controller never sends the target an `adopt` that can
+   acquire, so a target that released is never made to restore again. When the attempts run out it stays
    `adopt_pending` with `reconcile_more: false`, logged at ERROR, for an operator or the orphan
    sweep (CP-09).
 
@@ -145,7 +151,17 @@ Not built yet. Both answer in the edge error format (`{"error": {"code", ...}}`)
 6. Answer `200 {"tenant_id", "epoch": e, "released": true}`. Release is the last step, so any
    other answer means the task still owns the tenant.
 
-**`POST /tenants/{id}/adopt`**, body `{"from_epoch": e}` (CL-06)
+**`POST /tenants/{id}/adopt`**, body `{"from_epoch": e}` or `{"from_epoch": e, "check_only": true}` (CL-06)
+
+**Check-only** (`"check_only": true`): only report on a lease this task already holds, and
+never acquire, restore or release anything. `200` with the lease (as in step 1 below) if it
+holds a live lease and is serving, `503` while its restore is still running, and
+`409 WRONG_OWNER` if it does not hold a live lease. The controller sends this to the target
+after its first adopt, so a target that released after a failed restore is never made to
+acquire and restore again. A worker that ignored the flag would acquire, so it must be
+supported before the rebalance schedule is turned on.
+
+Without the flag:
 
 1. If this task already holds a live lease on the tenant: answer `200` with that lease (no new
    acquire). This makes adopt idempotent, which the rollback relies on. While a restore for the
