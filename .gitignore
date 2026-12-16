@@ -11,4 +11,4 @@ worker-cluster/infra/cdk.context.json
 # Edge layer: vendored Lambda deps built by `make edge-build`
 edge/infra/lambdas/authorizer/_vendor/
 edge/infra/cdk.out/
-.DS_STORE
+.DS_Store
