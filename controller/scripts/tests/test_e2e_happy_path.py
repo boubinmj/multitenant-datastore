@@ -8,8 +8,10 @@ from mtds.errors import ForbiddenError
 class FakeWorld:
     """Tenant status, an edge that refuses non-ACTIVE tenants, and the workflow runs."""
 
-    def __init__(self, *, provision_fails=None, delete_error=None, suspend_ignored=False):
-        self.status = None
+    def __init__(self, *, provision_fails=None, delete_error=None, suspend_ignored=False,
+                 existing=None):
+        self.status = existing
+        self.calls = []
         self.rows = []
         self.provision_fails = provision_fails
         self.delete_error = delete_error
@@ -24,11 +26,16 @@ class FakeAdmin:
 
     def call(self, method, path="", body=None):
         w = self.w
+        w.calls.append((method, path))
         tenant = {"tenant_id": "e2e-t", "status": w.status, "owner_task": "w-1/abc"}
         if method == "POST" and path == "":
+            if w.status is not None:
+                return 409, {"error": {"code": "TENANT_EXISTS"}}
             w.status = "PROVISIONING" if w.provision_fails else "ACTIVE"
             return 202, {"tenant": {**tenant, "status": "PROVISIONING"}}
         if method == "GET":
+            if w.status is None:
+                return 404, {"error": {"code": "TENANT_NOT_FOUND"}}
             return 200, {"tenant": {**tenant, "status": w.status}}
         if path.endswith("/suspend"):
             w.status = "SUSPENDED"
@@ -64,9 +71,10 @@ class FakeDb:
 
 
 class FakeAws:
-    def __init__(self, world, missing=()):
+    def __init__(self, world, missing=(), rules=("DISABLED",)):
         self.w = world
         self.missing = list(missing)
+        self.rules = rules
 
     def missing_parameters(self, names):
         return self.missing
@@ -84,7 +92,9 @@ class FakeAws:
         return f"arn:sm:{name}"
 
     def rule_states(self, arn):
-        return ["DISABLED"]
+        if isinstance(self.rules, Exception):
+            raise self.rules
+        return list(self.rules)
 
     def executions(self, sm, prefix):
         if sm == e2e.PROVISION_SM and self.w.provision_fails:
@@ -194,4 +204,60 @@ def test_preflight_checks_ssm_parameters(missing, expected):
     edge, results = e2e.preflight(FakeAws(world, missing=missing), out=lambda *_: None)
     assert edge["ApiUrl"] == "https://api/dev/"
     assert results[0].outcome == expected
-    assert "DISABLED" in results[-1].detail
+    assert [r.outcome for r in results[-2:]] == ["PASS", "PASS"]
+
+
+@pytest.mark.parametrize(
+    "rules,why",
+    [
+        (("ENABLED",), "ENABLED"),
+        (("DISABLED", "ENABLED"), "ENABLED"),
+        (RuntimeError("AccessDenied"), "could not read"),
+        ((), "can't verify"),
+    ],
+)
+def test_preflight_fails_unless_automation_is_verifiably_off(rules, why):
+    _, results = e2e.preflight(FakeAws(FakeWorld(), rules=rules), out=lambda *_: None)
+    switches = results[-2:]
+    assert [r.outcome for r in switches] == ["FAIL", "FAIL"]
+    assert all(why in r.detail for r in switches)
+    assert e2e.summary(results, out=lambda *_: None) == 1
+
+
+def test_existing_tenant_is_never_deleted():
+    # --tenant names a tenant that already exists: the run must not create, touch or delete it.
+    world = FakeWorld(existing="ACTIVE")
+    results = _path(world).run()
+    outcomes = _outcomes(results)
+    assert outcomes["1."] == "FAIL"
+    assert "already exists" in results[0].detail
+    assert outcomes["7."] == "SKIP"
+    assert not [c for c in world.calls if c[0] in ("POST", "DELETE")]
+    assert world.status == "ACTIVE"
+
+
+def test_create_conflict_sends_no_delete():
+    # The tenant appears between the check and the create (409 TENANT_EXISTS).
+    world = FakeWorld()
+    path = _path(world)
+    real_call = path.admin.call
+
+    def racing(method, path_="", body=None):
+        if method == "POST" and path_ == "":
+            world.status = "ACTIVE"
+        return real_call(method, path_, body)
+
+    path.admin.call = racing
+    results = path.run()
+    assert _outcomes(results)["1."] == "FAIL"
+    assert "409" in results[0].detail
+    assert ("DELETE", "/e2e-t") not in world.calls
+    assert _outcomes(results)["7."] == "SKIP"
+
+
+def test_failed_provision_of_own_tenant_is_still_torn_down():
+    world = FakeWorld(provision_fails="NoWorkerAvailable")
+    path = _path(world)
+    path.run()
+    assert path.created
+    assert ("DELETE", "/e2e-t") in world.calls

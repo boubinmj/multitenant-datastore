@@ -90,13 +90,14 @@ make controller-e2e ARGS="--rebalance-dry-run"
 
 Each run creates a new tenant `e2e-<UTC timestamp>` (tenant ids are never reused) and a tenant
 user `e2e+<tenant>@example.com`, which it deletes at the end. `--keep` leaves both in place and
-skips the delete. `--tenant` picks the id.
+skips the delete. `--tenant` picks the id; it must be new: if the tenant already exists the run
+stops at step 1 and never deletes it (only a tenant the run created itself is torn down).
 
 ## 5. What each step does and what to expect
 
 | # | Step | What the script does | Expected today |
 |---|---|---|---|
-| 0 | Preflight | SSM parameters, `EdgeStack` outputs, running worker tasks, switch states | `PASS`; both switches `DISABLED` |
+| 0 | Preflight | SSM parameters, `EdgeStack` outputs, running worker tasks, switch states | `PASS`. `FAIL` if the rebalance or failover rule is enabled, missing, or its state can't be read |
 | 1 | Provision | `POST /v1/admin/tenants`, then `GET` every 5 s until `ACTIVE`; stops early if the provision run failed | `PASS` in about 10–30 s, with an `owner_task` |
 | 2 | Tenant user | Cognito user with `custom:tenant_id`, group `tenant_user` | `PASS` |
 | 3 | SQL | `CREATE TABLE`, `INSERT 1`, `SELECT` returns `[[1]]`; retries the first call while the edge still answers 403 (caches, up to ~15 s) | `PASS` |

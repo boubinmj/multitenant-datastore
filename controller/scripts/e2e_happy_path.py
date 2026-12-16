@@ -234,6 +234,9 @@ class HappyPath:
     results: list[Result] = field(default_factory=list)
     db: Any = None
     user_email: str = ""
+    # True only once this run's own create was accepted. Teardown (delete) never runs otherwise,
+    # so a --tenant that names someone else's tenant is never deleted.
+    created: bool = False
 
     # ---- helpers --------------------------------------------------------------------------
 
@@ -277,9 +280,18 @@ class HappyPath:
     # ---- steps ------------------------------------------------------------------------------
 
     def provision(self) -> str:
+        # The API answers 202 also to a repeated create of a PROVISIONING tenant, so check first
+        # that the tenant is new: this run must only ever tear down a tenant it created.
+        status, body = self.admin.call("GET", f"/{self.tenant}")
+        if status != 404:
+            raise StepFailed(
+                f"tenant {self.tenant} already exists or can't be checked (GET answered {status}); "
+                "pick a new --tenant"
+            )
         status, body = self.admin.call("POST", "", {"tenant_id": self.tenant})
         if status != 202:
             raise StepFailed(f"POST /v1/admin/tenants answered {status}: {body}")
+        self.created = True
 
         def active():
             t = self._tenant()
@@ -418,6 +430,9 @@ class HappyPath:
 
         if keep:
             self.skip("7. delete", "--keep")
+        elif not self.created:
+            self.skip("7. delete", "this run did not create the tenant, so it is left alone")
+            self.cleanup()
         else:
             self._run("7. delete (DELETE -> DELETED)", self.delete)
             self.cleanup()
@@ -449,14 +464,21 @@ def preflight(aws, out=print) -> tuple[dict, list[Result]]:
             Result("0. worker tasks", PASS if n else FAIL, f"{n} running in {service}")
         )
 
-    flags = []
+    # Background automation would move or adopt the test tenant mid-run, so both switches must be
+    # verifiably off: FAIL when a rule is ENABLED, missing, or its state can't be read.
     for label, sm in (("rebalance schedule", REBALANCE_SM), ("failover rule", FAILOVER_SM)):
+        step = f"0. {label} disabled"
         try:
-            states = aws.rule_states(aws.state_machine_arn(sm)) or ["none"]
+            states = aws.rule_states(aws.state_machine_arn(sm))
         except Exception as e:  # noqa: BLE001
-            states = [f"unknown ({e.__class__.__name__})"]
-        flags.append(f"{label}: {'/'.join(states)}")
-    results.append(Result("0. flags (expected DISABLED)", PASS, "; ".join(flags)))
+            results.append(Result(step, FAIL, f"could not read the rule state: {e}"))
+            continue
+        if not states:
+            results.append(Result(step, FAIL, f"no EventBridge rule targets {sm}; can't verify"))
+        elif any(state != "DISABLED" for state in states):
+            results.append(Result(step, FAIL, f"state {'/'.join(states)}; deploy with it off"))
+        else:
+            results.append(Result(step, PASS, "DISABLED"))
     for r in results:
         out(f"    {r.outcome}: {r.step}: {r.detail}")
     return edge, results
