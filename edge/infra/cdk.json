@@ -1,17 +1,14 @@
 {
   "app": "python3 app.py",
   "context": {
-    "dataPlane": {
-      "albDns": "internal-Worker-Route-PekZdWeL227q-14647047.us-east-2.elb.amazonaws.com",
-      "targetArn": "arn:aws:elasticloadbalancing:us-east-2:257656107916:listener/app/Worker-Route-PekZdWeL227q/88f3143e14b0b59f/d085d6103d70c171",
-      "vpcId": "vpc-05bf7946d900eb38f",
-      "subnetIds": [
-        "subnet-012f7f126da02a061",
-        "subnet-060823f0d056f6252"
-      ],
-      "albSecurityGroupId": "sg-0db80f42bde5c3cf7",
-      "port": 80
-    },
+   "dataPlane": {
+    "albDns": "internal-Worker-Route-bEOefQTJzeDG-748531539.us-east-2.elb.amazonaws.com",
+    "targetArn": "arn:aws:elasticloadbalancing:us-east-2:584945408852:listener/app/Worker-Route-bEOefQTJzeDG/9ffac2d7293b022c/440e6f0dbf009c93",
+    "vpcId": "vpc-029aa72c3c89858c4",
+    "subnetIds": ["subnet-09fcbde930f81e403", "subnet-0e2a6baba770fbf8e"],
+    "albSecurityGroupId": "sg-0e12ae09145e8aec2",
+    "port": 80
+  },
     "tenantApiArnParameter": "/mtdb/dev/control-plane/tenant-api-lambda-arn"
   }
 }

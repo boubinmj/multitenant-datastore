@@ -32,11 +32,19 @@ CDK app in `controller/infra` (stack `ControlPlaneStack`, us-east-2).
   through CP-11, never bulk redriven) in
   [docs/interfaces/work-queues.md](../docs/interfaces/work-queues.md).
   Code in `infra/control_plane/work_queues.py`. No producer or consumer is wired yet.
+- CP-13 observability: X-Ray on every Lambda and state machine; alarms on failed or timed-out
+  workflow runs, Lambda errors and throttles, failover runs, DLQ depth, tenants with no live
+  owner for 5 minutes (`mtdb-dev-placement-owner-check`, every minute) and replication lag
+  above 5 s. Every alarm notifies SNS `mtdb-dev-control-plane-alarms`; subscribe an email with
+  `-c alarmEmail=you@example.com`. Dashboard `mtdb-dev-control-plane`. Alarm list and runbook in
+  [docs/interfaces/control-plane-observability.md](../docs/interfaces/control-plane-observability.md).
+  Code in `infra/control_plane/observability.py`.
 
 End-to-end happy path (provision, SQL through the edge, suspend, resume, delete) against the
 deployed stacks: `scripts/e2e_happy_path.py`, steps and expected results in
 [docs/e2e-runbook.md](../docs/e2e-runbook.md). Switches, all off by default:
-`placementRebalanceEnabled`, `placementFailoverEnabled`, `requireWorkerDelete` (CDK context).
+`placementRebalanceEnabled`, `placementFailoverEnabled`, `requireWorkerDelete`, `alarmEmail`
+(CDK context).
 
 ```sh
 make controller-test     # synth assertions, no AWS needed

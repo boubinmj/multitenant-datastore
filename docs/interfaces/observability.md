@@ -1,5 +1,8 @@
 # Edge observability (ID-11)
 
+Control plane (workflows, controller Lambdas, unowned tenants, replication lag): see
+[control-plane-observability.md](control-plane-observability.md) (CP-13).
+
 | What | Where |
 |---|---|
 | Access logs (JSON, one line per request) | CloudWatch Logs `/mtds/edge/api-access` (14-day retention) |

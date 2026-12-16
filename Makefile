@@ -75,3 +75,23 @@ sdk-test: ; cd sdk && python -m pytest tests -q
 .PHONY: console console-test
 console: ; python console/serve.py
 console-test: ; python -m pytest console/tests -q
+
+# ---------------------------------------------------------------------------
+# Control plane (CP-xx issues). Deploy after the worker cluster (it reads the cluster's SSM
+# parameters) and before the edge (the edge reads the tenant API's ARN from SSM).
+# Optional switches, each off by default: -c placementRebalanceEnabled=true,
+# -c placementFailoverEnabled=true, -c requireWorkerDelete=true (pass with CDK_ARGS=...).
+# ---------------------------------------------------------------------------
+CONTROLLER_INFRA_DIR := controller/infra
+CONTROLLER_CDK := cd $(CONTROLLER_INFRA_DIR) && cdk
+
+.PHONY: controller-test controller-synth controller-diff controller-deploy controller-e2e
+
+controller-test: ; cd $(CONTROLLER_INFRA_DIR) && python -m pytest -q && cd ../scripts && python -m pytest -q
+controller-synth: ; $(CONTROLLER_CDK) synth $(CDK_ARGS)
+controller-diff: ; $(CONTROLLER_CDK) diff $(CDK_ARGS)
+controller-deploy: ; $(CONTROLLER_CDK) deploy $(CDK_ARGS)
+
+# End-to-end happy path against the deployed stacks (docs/e2e-runbook.md). Needs
+# MTDS_ADMIN_USERNAME / MTDS_ADMIN_PASSWORD. E.g. make controller-e2e ARGS="--rebalance-dry-run"
+controller-e2e: ; python controller/scripts/e2e_happy_path.py $(ARGS)
