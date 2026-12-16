@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from aws_cdk import RemovalPolicy
+from aws_cdk import ArnFormat, Duration, RemovalPolicy, Stack
 from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_ec2 as ec2
 from aws_cdk import aws_ecr_assets as ecr_assets
@@ -17,6 +17,29 @@ from worker_cluster.storage_layout import MIGRATIONS_PREFIX, TENANTS_PREFIX
 
 SERVICE_DIR = Path(__file__).resolve().parents[2] / "service"
 API_PORT = 8080
+# Tag on every per-tenant KMS key. Must match KMS_TENANT_TAG in
+# controller/infra/control_plane/provision_workflow.py.
+KMS_TENANT_TAG = "mtdb:tenant_id"
+
+
+def tenant_backup_keys_statement(stack: Stack, actions: list[str]) -> iam.PolicyStatement:
+    """Use of the per-tenant KMS keys (tagged KMS_TENANT_TAG), only through S3 (SSE-KMS)."""
+    return iam.PolicyStatement(
+        sid="TenantBackupKeys",
+        actions=actions,
+        resources=[
+            stack.format_arn(
+                service="kms",
+                resource="key",
+                resource_name="*",
+                arn_format=ArnFormat.SLASH_RESOURCE_NAME,
+            )
+        ],
+        conditions={
+            "Null": {f"aws:ResourceTag/{KMS_TENANT_TAG}": "false"},
+            "StringEquals": {"kms:ViaService": f"s3.{stack.region}.amazonaws.com"},
+        },
+    )
 
 
 class WorkerService(Construct):
@@ -40,12 +63,12 @@ class WorkerService(Construct):
         super().__init__(scope, construct_id)
 
         vpc = network.vpc
+        stack = Stack.of(self)
 
         self.cluster = ecs.Cluster(self, "Cluster", vpc=vpc)
 
-        # Task role: what the worker code itself may do. S3 access only, scoped to
-        # the worker's prefixes. No KMS permissions needed: the bucket uses the
-        # aws/s3 managed key, which S3 uses on the caller's behalf.
+        # Task role: what the worker code itself may do. S3 access scoped to the worker's
+        # prefixes, plus the per-tenant KMS keys Litestream encrypts backups with (below).
         self.task_role = iam.Role(
             self,
             "TaskRole",
@@ -57,6 +80,8 @@ class WorkerService(Construct):
                 actions=[
                     "s3:GetObject",
                     "s3:PutObject",
+                    # Litestream's retention deletes compacted/old LTX files.
+                    "s3:DeleteObject",
                     "s3:GetObjectTagging",
                     "s3:PutObjectTagging",
                 ],
@@ -83,6 +108,25 @@ class WorkerService(Construct):
             )
         )
 
+        # Litestream looks up the bucket's region (listed in its S3 permission guide).
+        self.task_role.add_to_policy(
+            iam.PolicyStatement(
+                sid="BucketLocation",
+                actions=["s3:GetBucketLocation"],
+                resources=[bucket.bucket_arn],
+            )
+        )
+
+        # Per-tenant backup keys. The control plane's provision workflow (CP-05) creates one
+        # key per tenant, tagged mtdb:tenant_id, with the default key policy, so this IAM
+        # grant is enough. S3 calls KMS on the worker's behalf for SSE-KMS (GenerateDataKey
+        # on upload, Decrypt on download/restore), so no KMS VPC endpoint is needed, and
+        # kms:ViaService keeps the worker from using the keys directly.
+        # A LITESTREAM_DEFAULT_KMS_KEY_ID key would need the same tag (or its own grant).
+        self.task_role.add_to_policy(
+            tenant_backup_keys_statement(stack, ["kms:GenerateDataKey", "kms:Decrypt"])
+        )
+
         # Lease reads and conditional writes only (service/app/placement.py). Reached
         # through the DynamoDB gateway endpoint from CL-01.
         self.task_role.add_to_policy(
@@ -92,12 +136,12 @@ class WorkerService(Construct):
                 resources=[placement_table.table_arn],
             )
         )
-        # Status reads for the ACTIVE guard. UpdateItem is only for the stand-in tenant
-        # registration in POST /tenants/{id}; drop it once the control plane creates tenants.
+        # Status reads for the ACTIVE guard. Read-only: the control plane (CP-04/CP-05)
+        # creates tenant rows and changes their status.
         self.task_role.add_to_policy(
             iam.PolicyStatement(
                 sid="TenantStatus",
-                actions=["dynamodb:GetItem", "dynamodb:UpdateItem"],
+                actions=["dynamodb:GetItem"],
                 resources=[tenants_table.table_arn],
             )
         )
@@ -138,7 +182,14 @@ class WorkerService(Construct):
                 "PLACEMENT_TABLE_REGION": placement_table.env.region,
                 "TENANTS_TABLE_NAME": tenants_table.table_name,
                 "TENANTS_TABLE_REGION": tenants_table.env.region,
+                # Litestream replicates each owned tenant to tenants/{id}/gen-{epoch}/ here.
+                # Optional: LITESTREAM_DEFAULT_KMS_KEY_ID for tenants without their own key.
+                "TENANT_BUCKET_NAME": bucket.bucket_name,
+                "TENANT_BUCKET_REGION": bucket.env.region,
             },
+            # Time for the shutdown hook: Litestream's final sync (up to 30s) per tenant,
+            # in parallel, then lease release. ECS sends SIGKILL after this.
+            stop_timeout=Duration.seconds(60),
             logging=ecs.LogDrivers.aws_logs(stream_prefix="worker", log_group=log_group),
         )
 

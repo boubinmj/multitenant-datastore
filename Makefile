@@ -20,6 +20,28 @@ cluster-deploy:
 cluster-destroy:
 	$(CLUSTER_CDK) destroy
 
+# CL-13: point-in-time restore of one tenant's backup into ./<TENANT>-restored.db, using the
+# worker image (it has litestream). Your AWS credentials are passed in as env vars.
+#   make cluster-pitr BUCKET=<TenantBucketName> TENANT=acme [AT=2026-12-14T15:04:05Z]
+#   make cluster-pitr BUCKET=... TENANT=acme LIST=1      # generations and their time spans
+CLUSTER_IMAGE := mtdb-worker-local
+.PHONY: cluster-pitr cluster-rpo
+cluster-pitr:
+	docker build -q -t $(CLUSTER_IMAGE) worker-cluster/service
+	eval "$$(aws configure export-credentials --format env)" && \
+	docker run --rm --user "$$(id -u):$$(id -g)" -v "$(CURDIR):/out" \
+	  -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
+	  -e AWS_REGION=$(or $(AWS_REGION),us-east-2) -e TENANT_BUCKET_NAME=$(BUCKET) \
+	  $(CLUSTER_IMAGE) python -m app.pitr $(TENANT) \
+	  $(if $(LIST),--list,-o /out/$(TENANT)-restored.db $(if $(AT),--at $(AT)))
+
+# CL-13: measure RPO (time from an acknowledged write to its upload to S3) for one tenant.
+# Needs MTDS_API_URL / MTDS_USERNAME / MTDS_PASSWORD for a user of that tenant (see sdk/).
+#   make cluster-rpo BUCKET=<TenantBucketName> TENANT=acme [WRITES=30]
+cluster-rpo:
+	PYTHONPATH=sdk python worker-cluster/scripts/rpo_probe.py \
+	  --bucket $(BUCKET) --tenant $(TENANT) --writes $(or $(WRITES),30)
+
 # ---------------------------------------------------------------------------
 # Edge layer (identity + API Gateway, ID-xx issues). Run from the repo root
 # with your venv active and AWS_PROFILE pointing at the team account.

@@ -1,11 +1,21 @@
 from aws_cdk import CfnOutput, Stack
+from aws_cdk import aws_dynamodb as dynamodb
+from aws_cdk import aws_ssm as ssm
 from constructs import Construct
 
+from worker_cluster.backup_verifier import BackupVerifier
 from worker_cluster.compute import WorkerService
-from worker_cluster.control_plane_standins import ControlPlaneStandins
 from worker_cluster.network import WorkerNetwork
 from worker_cluster.router import LISTENER_PORT, TenantRouter
 from worker_cluster.storage import TenantStorage
+
+# Must match controller/infra/control_plane/{tenants_table,placement_table}.py.
+TENANTS_TABLE_NAME = "mtdb-dev-tenants"
+PLACEMENT_TABLE_NAME = "mtdb-dev-placement"
+
+# Read by the control plane's provision workflow (controller/infra/control_plane/
+# provision_workflow.py, WORKER_*_PARAMETER) at its deploy time.
+SSM_PREFIX = "/mtdb/dev/worker-cluster"
 
 
 class WorkerClusterStack(Stack):
@@ -17,16 +27,13 @@ class WorkerClusterStack(Stack):
         self.network = WorkerNetwork(self, "Network")
         self.storage = TenantStorage(self, "Storage")
 
-        # TEMPORARY stand-ins until the control plane creates the real placement and
-        # tenants tables. To switch, import the real tables instead and delete
-        # control_plane_standins.py:
-        #     from aws_cdk import aws_dynamodb as dynamodb
-        #     placement_table = dynamodb.Table.from_table_name(self, "Placement", "<name>")
-        #     tenants_table = dynamodb.Table.from_table_name(self, "Tenants", "<name>")
-        # (use Table.from_table_arn if a table is in another region or account).
-        standins = ControlPlaneStandins(self, "ControlPlaneStandins")
-        placement_table = standins.placement_table
-        tenants_table = standins.tenants_table
+        # The control plane's tables (controller/infra: CP-02 tenants, CP-03 placement).
+        # Imported by their fixed names, so there is no cross-stack reference. The control
+        # plane stack owns them (RETAIN): this stack never creates or deletes them.
+        placement_table = dynamodb.Table.from_table_name(
+            self, "PlacementTable", PLACEMENT_TABLE_NAME
+        )
+        tenants_table = dynamodb.Table.from_table_name(self, "TenantsTable", TENANTS_TABLE_NAME)
 
         self.workers = WorkerService(
             self,
@@ -44,6 +51,29 @@ class WorkerClusterStack(Stack):
             cluster=self.workers.cluster,
             image=self.workers.image,
             placement_table=placement_table,
+        )
+
+        # CL-13: nightly restore + integrity_check of a sample of tenants.
+        self.backup_verifier = BackupVerifier(
+            self,
+            "BackupVerifier",
+            network=self.network,
+            cluster=self.workers.cluster,
+            image=self.workers.image,
+            bucket=self.storage.bucket,
+        )
+        CfnOutput(
+            self,
+            "RunBackupVerifier",
+            description="Run the nightly backup check now",
+            value=(
+                "aws ecs run-task --launch-type FARGATE"
+                f" --cluster {self.workers.cluster.cluster_name}"
+                f" --task-definition {self.backup_verifier.task_definition.task_definition_arn}"
+                " --network-configuration 'awsvpcConfiguration={subnets=["
+                f"{self.network.vpc.isolated_subnets[0].subnet_id}],securityGroups=["
+                f"{self.backup_verifier.security_group.security_group_id}]}}'"
+            ),
         )
 
         # Paste this output into edge/infra/cdk.json as context "dataPlane" (ID-05).
@@ -75,3 +105,18 @@ class WorkerClusterStack(Stack):
         CfnOutput(self, "ServiceName", value=self.workers.service.service_name)
         CfnOutput(self, "PlacementTableName", value=placement_table.table_name)
         CfnOutput(self, "TenantsTableName", value=tenants_table.table_name)
+
+        # For the control plane stack: deploy this stack first, then the control plane.
+        for construct_id, name, value in (
+            ("VpcIdParam", "vpc-id", self.network.vpc.vpc_id),
+            (
+                "PrivateSubnetIdParam",
+                "private-subnet-id",
+                self.network.vpc.isolated_subnets[0].subnet_id,
+            ),
+            ("ClusterNameParam", "cluster-name", self.workers.cluster.cluster_name),
+            ("ServiceNameParam", "service-name", self.workers.service.service_name),
+        ):
+            ssm.StringParameter(
+                self, construct_id, parameter_name=f"{SSM_PREFIX}/{name}", string_value=value
+            )

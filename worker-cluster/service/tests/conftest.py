@@ -74,8 +74,40 @@ def client(tmp_path, monkeypatch, placement, catalog):
     monkeypatch.setattr(main, "TASK_ID", "task-under-test")
     monkeypatch.setattr(main, "_leases", {})
     monkeypatch.setattr(main, "_locks", {})
+    monkeypatch.setattr(main, "_replicator", None)
     main.app.dependency_overrides[get_placement_client] = lambda: placement
     main.app.dependency_overrides[get_tenant_catalog] = lambda: catalog
     # Not used as a context manager, so the lifespan (env-based clients, heartbeat) doesn't run.
     yield TestClient(main.app)
     main.app.dependency_overrides.clear()
+
+
+@pytest.fixture
+def set_status(ddb, catalog):
+    """set_status(tenant_id, status): write a tenant's status the way the control plane
+    does (the worker only reads it)."""
+
+    def _set_status(tenant_id: str, status: str) -> None:
+        ddb.update_item(
+            TableName=catalog.config.table_name,
+            Key={catalog.config.key_attr: {"S": tenant_id}},
+            UpdateExpression="SET #s = :s",
+            ExpressionAttributeNames={"#s": catalog.config.status_attr},
+            ExpressionAttributeValues={":s": {"S": status}},
+        )
+
+    return _set_status
+
+
+@pytest.fixture
+def provision(client, set_status):
+    """Provision a tenant like the control plane's CP-05 workflow: row as PROVISIONING,
+    POST /tenants/{id} on the worker, then ACTIVE. Returns the worker's response."""
+
+    def _provision(tenant_id: str):
+        set_status(tenant_id, "PROVISIONING")
+        resp = client.post(f"/tenants/{tenant_id}")
+        set_status(tenant_id, "ACTIVE")
+        return resp
+
+    return _provision

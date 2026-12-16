@@ -22,7 +22,7 @@ plane; defined in `controller/infra/control_plane/tenants_table.py` (`ControlPla
 | `status` | S | yes | `PROVISIONING`, `ACTIVE`, `SUSPENDED`, `DELETING`, `DELETED` | CP-04, CP-05, CP-06 |
 | `schema_ver` | N | yes | last migration applied to the tenant DB; `0` = none | CP-04 (0), migrations (CP-11) |
 | `quota` | M | yes | `requests_per_sec` (N, default 10), `burst` (N, 20), `requests_per_day` (N, 100000) | CP-04 |
-| `kms_key_arn` | S | once provisioned | ARN of the tenant's KMS key | CP-05 provision workflow |
+| `kms_key_arn` | S | once provisioned | ARN of the tenant's KMS key, tagged `mtdb:tenant_id` (the worker's IAM grant relies on that tag); encrypts its S3 backups | CP-05 provision workflow |
 | `created_at` | S | yes | ISO-8601 UTC, e.g. `2026-12-01T18:02:00Z` | CP-04 on create |
 | `updated_at` | S | yes | ISO-8601 UTC, changed on every write | every writer |
 
@@ -60,6 +60,7 @@ pass the authorizer (ID-03) and the worker guards (CL-04).
 |---|---|---|
 | ID-03 authorizer | `status` | `GetItem` by `tenant_id`, cached ~5 s |
 | ID-07 usage plans | `quota` | `GetItem` by `tenant_id` |
-| Worker cluster | `status` | `GetItem` by `tenant_id` |
+| Worker cluster (CL-04 guards) | `status` | `GetItem` by `tenant_id` on every request |
+| Worker cluster (Litestream replication) | `kms_key_arn` | `GetItem` by `tenant_id` when the worker starts replicating a tenant it owns (after `POST /tenants/{id}`, and on restart of a crashed replicator); the key encrypts the tenant's S3 backups (SSE-KMS). Missing = bucket default encryption. Renaming it needs `TENANTS_KMS_KEY_ATTR` on the worker. |
 | CP-04 tenant API | whole item | `GetItem`, `Scan` for the admin list |
 | Sweeps / console filters | items in one state | `Query` on `ByStatus` |
