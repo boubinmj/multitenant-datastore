@@ -1,4 +1,6 @@
 from aws_cdk import CfnOutput, Stack
+from aws_cdk import aws_lambda as _lambda
+from aws_cdk import aws_ssm as ssm
 from constructs import Construct
 
 from edge_api.api import EdgeApi
@@ -28,11 +30,23 @@ class EdgeStack(Stack):
                 self.identity.console_client.user_pool_client_id,
             ],
         )
+        # ID-10: admin routes -> control-plane tenant API (CP-04), when its SSM parameter is set.
+        tenant_api_param = self.node.try_get_context("tenantApiArnParameter")
+        tenant_api_fn = None
+        if tenant_api_param:
+            tenant_api_fn = _lambda.Function.from_function_attributes(
+                self,
+                "TenantApiFn",
+                function_arn=ssm.StringParameter.value_for_string_parameter(self, tenant_api_param),
+                same_environment=True,
+            )
+
         self.edge_api = EdgeApi(
             self,
             "EdgeApi",
             authorizer_function=self.authorizer.function,
             data_plane=DataPlaneConfig.from_context(self.node.try_get_context("dataPlane")),
+            tenant_api_function=tenant_api_fn,
         )
 
         self.observability = EdgeObservability(

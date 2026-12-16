@@ -11,6 +11,7 @@
       ],
       "albSecurityGroupId": "sg-0db80f42bde5c3cf7",
       "port": 80
-    }
+    },
+    "tenantApiArnParameter": "/mtdb/dev/control-plane/tenant-api-lambda-arn"
   }
 }
