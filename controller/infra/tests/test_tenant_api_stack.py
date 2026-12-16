@@ -53,7 +53,8 @@ def test_lambda_environment_points_at_tables_and_workflows(template):
 
 
 def test_two_named_state_machines(template):
-    template.resource_count_is("AWS::StepFunctions::StateMachine", 2)
+    # Plus the CP-07 rebalance workflow (tests/test_placement_controller.py).
+    template.resource_count_is("AWS::StepFunctions::StateMachine", 3)
     for name in (PROVISION_STATE_MACHINE_NAME, DELETE_STATE_MACHINE_NAME):
         template.has_resource_properties(
             "AWS::StepFunctions::StateMachine", {"StateMachineName": name}
@@ -119,19 +120,8 @@ def test_lambda_arn_published_to_ssm(template):
     )
 
 
-# The provision workflow is CP-05 now: tests/test_provision_workflow.py.
-@pytest.mark.parametrize("workflow, old, new", [("DeleteWorkflow", "DELETING", "DELETED")])
-def test_placeholder_workflows_make_conditional_status_change(template, workflow, old, new):
-    (sm,) = [
-        r
-        for logical_id, r in template.find_resources("AWS::StepFunctions::StateMachine").items()
-        if workflow in logical_id
-    ]
-    definition = json.dumps(sm["Properties"]["DefinitionString"])
-    assert "updateItem" in definition
-    assert "#s = :old" in definition
-    assert old in definition and new in definition
-    assert "ConditionalCheckFailedException" in definition
+# The workflows themselves: tests/test_provision_workflow.py (CP-05) and
+# tests/test_delete_workflow.py (CP-06).
 
 
 def test_outputs(template):

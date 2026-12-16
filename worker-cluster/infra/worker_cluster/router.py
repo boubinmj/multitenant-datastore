@@ -22,6 +22,7 @@ from aws_cdk import aws_logs as logs
 from constructs import Construct
 
 from worker_cluster.network import WorkerNetwork
+from worker_cluster.tracing import XRAY_ENV, add_xray_daemon
 
 ROUTER_PORT = 8080
 LISTENER_PORT = 80
@@ -80,8 +81,13 @@ class TenantRouter(Construct):
             environment={
                 "PLACEMENT_TABLE_NAME": placement_table.table_name,
                 "PLACEMENT_TABLE_REGION": placement_table.env.region,
+                **XRAY_ENV,
             },
             logging=ecs.LogDrivers.aws_logs(stream_prefix="router", log_group=log_group),
+        )
+        # CL-14: traces go to this sidecar; metrics are EMF lines in the router's logs.
+        add_xray_daemon(
+            task_definition, task_role=task_role, log_group=log_group, stream_prefix="xray"
         )
 
         # Outbound to workers (:8080), DynamoDB (gateway endpoint) and CloudWatch Logs.

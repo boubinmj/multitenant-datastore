@@ -24,7 +24,7 @@ Environment:
     TENANTS_TABLE_NAME            mtdb-dev-tenants
     PLACEMENT_TABLE_NAME          mtdb-dev-placement
     PROVISION_STATE_MACHINE_ARN   provision workflow (CP-05)
-    DELETE_STATE_MACHINE_ARN      delete workflow (CP-06; placeholder until then)
+    DELETE_STATE_MACHINE_ARN      delete workflow (CP-06)
     EDGE_STACK_NAME               EdgeStack; its `ApiId` output names the API for usage plans
 
 Side effects on the edge (ID-07, docs/interfaces/tenant-api.md): create makes the tenant's usage

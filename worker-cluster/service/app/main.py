@@ -17,6 +17,9 @@ Single writer per file: every statement on a tenant's file runs while holding th
 tenant's lock, so only one statement touches a file at a time. This relies on
 running exactly one server process (uvicorn --workers 1).
 
+Assignment (POST /tenants/{id}): take the lease at a new epoch, restore the tenant's newest
+backup from S3 or create an empty database, start replicating to gen-{epoch}, then serve.
+
 Leases: this process remembers the leases it holds, and a background thread renews them.
 The lease protocol is in placement.py. Each lease also records this task's address, so the
 router (router.py) can find the owner.
@@ -37,9 +40,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
+from app import metrics, tracing
 from app.errors import api_error, install_error_handlers
 from app.placement import (
     Lease,
@@ -48,6 +52,7 @@ from app.placement import (
     PlacementClient,
     get_placement_client,
 )
+from app.replication import ReplicationConfig, Replicator, db_files
 from app.task_address import own_address
 from app.tenants import ACTIVE, TenantCatalog, get_tenant_catalog
 
@@ -87,6 +92,13 @@ def _error(status: int, code: str, message: str) -> HTTPException:
 
 _leases: dict[str, Lease] = {}
 _leases_guard = threading.Lock()
+# For metrics (CL-14): when this task took each tenant, and its last write (Unix seconds).
+_acquired_at: dict[str, float] = {}
+_last_write: dict[str, float] = {}
+
+# Litestream replication of owned tenants to S3. None when no bucket is configured
+# (local docker compose, tests).
+_replicator: Replicator | None = None
 
 
 def _held_lease(tenant_id: str) -> Lease | None:
@@ -101,8 +113,12 @@ def _store_lease(lease: Lease) -> None:
 
 def _drop_lease(lease: Lease) -> None:
     with _leases_guard:
-        if _leases.get(lease.tenant_id) == lease:
+        dropped = _leases.get(lease.tenant_id) == lease
+        if dropped:
             del _leases[lease.tenant_id]
+    # Not the owner any more: stop writing to S3 right away.
+    if dropped and _replicator is not None:
+        _replicator.stop(lease.tenant_id)
 
 
 def _locally_valid(lease: Lease, placement: PlacementClient) -> bool:
@@ -144,15 +160,56 @@ def renew_all(placement: PlacementClient) -> None:
         else:
             _store_lease(renewed)
 
+    if _replicator is not None:
+        # Restart crashed replicators, stop ones for tenants no longer held.
+        with _leases_guard:
+            held_now = dict(_leases)
+        _replicator.reconcile(held_now)
+
+
+def emit_tenant_metrics(placement: PlacementClient) -> None:
+    """Per held tenant, each heartbeat (CL-14): database size, lease age and time left, and
+    replication lag (how long the newest write has waited for its upload to S3)."""
+    with _leases_guard:
+        held = list(_leases.values())
+    now = time.time()
+    for lease in held:
+        tenant_id = lease.tenant_id
+        values: dict[str, tuple[float, str]] = {
+            "LeaseAgeSeconds": (round(now - _acquired_at.get(tenant_id, now), 1), "Seconds"),
+            "LeaseRemainingSeconds": (
+                round((lease.lease_until_ms - placement.now_ms()) / 1000, 1), "Seconds"
+            ),
+        }
+        try:
+            files = db_files(DATA_DIR / f"{tenant_id}.db")
+            size = sum(f.stat().st_size for f in files if f.exists())
+            values["DatabaseBytes"] = (size, "Bytes")
+        except OSError:
+            pass  # file replaced mid-check; next heartbeat
+        if _replicator is not None:
+            try:
+                lag = _replicator.replication_lag(lease, _last_write.get(tenant_id), now)
+                values["ReplicationLagSeconds"] = (round(lag, 1), "Seconds")
+            except Exception:
+                log.exception("measuring replication lag for %s failed", tenant_id)
+        metrics.emit("mtdb/worker", {"TenantId": tenant_id}, values,
+                     epoch=lease.epoch, task_id=TASK_ID)
+
 
 def _heartbeat(placement: PlacementClient, stop: threading.Event) -> None:
     while not stop.wait(RENEW_INTERVAL_SECONDS):
         renew_all(placement)
+        try:
+            emit_tenant_metrics(placement)
+        except Exception:
+            # Metrics must never stop lease renewal.
+            log.exception("emitting tenant metrics failed")
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global WORKER_ADDR
+    global WORKER_ADDR, _replicator
     # Fail at startup, not on the first request, if the tables aren't configured.
     placement = get_placement_client()
     catalog = get_tenant_catalog()
@@ -161,6 +218,13 @@ async def lifespan(_app: FastAPI):
 
         create_local_tables(placement, catalog)
 
+    replication_config = ReplicationConfig.from_env(DATA_DIR)
+    if replication_config is None:
+        log.warning("TENANT_BUCKET_NAME not set: tenant databases are NOT replicated to S3")
+    else:
+        _replicator = Replicator(replication_config, kms_key_for=catalog.kms_key_id)
+
+    tracing.init("tenant-worker")
     WORKER_ADDR = own_address(WORKER_PORT)
     log.info("worker task id %s at %s", TASK_ID, WORKER_ADDR or "(no address: not routable)")
     stop = threading.Event()
@@ -173,6 +237,9 @@ async def lifespan(_app: FastAPI):
     finally:
         stop.set()
         thread.join(timeout=5)
+        # Final sync of every tenant to S3 while we still own them, then release.
+        if _replicator is not None:
+            _replicator.stop_all()
         # The files die with this task, so let another task take over right away.
         with _leases_guard:
             held = list(_leases.values())
@@ -299,44 +366,92 @@ def health() -> dict:
     return {"status": "ok", "task_id": TASK_ID}
 
 
+def _remove_db_files(path: Path) -> None:
+    for f in db_files(path):
+        f.unlink(missing_ok=True)
+
+
+def _create_empty(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = _open(path, create=True)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    finally:
+        conn.close()
+
+
+def _give_up(lease: Lease, placement: PlacementClient) -> None:
+    """Drop and release a lease we can't serve, so another attempt can take the tenant."""
+    _drop_lease(lease)
+    try:
+        placement.release(lease)
+    except Exception:
+        # It expires on its own within LEASE_SECONDS.
+        log.exception("releasing lease on %s failed", lease.tenant_id)
+
+
 @app.post("/tenants/{tenant_id}", status_code=201)
-def create_tenant(
+def assign_tenant(
     tenant_id: str,
     placement: PlacementClient = Depends(get_placement_client),
-    catalog: TenantCatalog = Depends(get_tenant_catalog),
 ) -> dict:
-    """STAND-IN for control-plane provisioning: take ownership, mark ACTIVE, create the file.
+    """Assign the tenant to this task: take the lease, get its database ready, replicate, serve.
 
-    Once the placement controller assigns owners, this should only create the file.
+    Called for every assignment: by the provision workflow (CP-05 create_db) for a new tenant,
+    and by the placement controller (CP-07, failover) to move a tenant here. Under the tenant
+    lock, so /execute requests for it wait until the database is ready:
+
+    1. Lease. Already holding a live lease with the file present: 409 TENANT_EXISTS (an earlier
+       call got this far). Otherwise acquire at a new epoch (409 WRONG_OWNER if another task
+       holds it). A file left from an older epoch is discarded: S3 is the source of truth.
+    2. Database. Restore the newest earlier generation gen-{n < epoch} from S3 (snapshot +
+       WAL) if one exists, else create an empty one. If a backup exists but can't be restored,
+       release the lease and answer 503 RESTORE_FAILED: never serve an empty file instead.
+    3. Start replicating to gen-{epoch}.
     """
     path = _db_path(tenant_id)
     with _lock_for(tenant_id):
-        if path.exists():
-            raise _error(409, "TENANT_EXISTS", "tenant already exists on this task")
-
         lease = _held_lease(tenant_id)
-        if lease is None or not placement.holds(lease):
-            try:
-                lease = placement.acquire(
-                    tenant_id, TASK_ID, LEASE_SECONDS, owner_addr=WORKER_ADDR
-                )
-            except LeaseConflict:
-                raise _error(409, "WRONG_OWNER", "another task owns the tenant") from None
-            _store_lease(lease)
+        if lease is not None and _locally_valid(lease, placement) and placement.holds(lease):
+            if path.exists():
+                raise _error(409, "TENANT_EXISTS", "tenant already exists on this task")
+            # Owned, but the file is gone (an earlier attempt failed). Start over at a new
+            # epoch, so the restore below can include this epoch's own backup.
+            _give_up(lease, placement)
+        elif lease is not None:
+            _drop_lease(lease)
 
-        catalog.register(tenant_id)
-
-        path.parent.mkdir(parents=True, exist_ok=True)
-        conn = _open(path, create=True)
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
-        finally:
-            conn.close()
+            lease = placement.acquire(tenant_id, TASK_ID, LEASE_SECONDS, owner_addr=WORKER_ADDR)
+        except LeaseConflict:
+            raise _error(409, "WRONG_OWNER", "another task owns the tenant") from None
+        # Before storing the lease, so the heartbeat can't start replicating a stale file.
+        _remove_db_files(path)
+        _store_lease(lease)
+        _acquired_at[tenant_id] = time.time()
+        _last_write.pop(tenant_id, None)
+
+        restored_from = None
+        if _replicator is not None:
+            try:
+                restored_from = _replicator.restore(tenant_id, lease.epoch, path)
+            except Exception:
+                log.exception("restoring %s failed", tenant_id)
+                _give_up(lease, placement)
+                raise _error(
+                    503, "RESTORE_FAILED", "the tenant's backup could not be restored"
+                ) from None
+        if restored_from is None:
+            _create_empty(path)
+
+        if _replicator is not None:
+            _replicator.start(lease)
     return {
         "tenant_id": tenant_id,
         "owner_task": TASK_ID,
         "owner_addr": lease.owner_addr,
         "epoch": lease.epoch,
+        "restored_from": restored_from,
     }
 
 
@@ -344,8 +459,34 @@ def create_tenant(
 def execute(
     tenant_id: str,
     statement: Statement,
+    request: Request,
     placement: PlacementClient = Depends(get_placement_client),
     catalog: TenantCatalog = Depends(get_tenant_catalog),
+) -> dict:
+    started = time.monotonic()
+    status = 500
+    try:
+        with tracing.segment(
+            "tenant-worker",
+            request.headers.get(tracing.TRACE_HEADER),
+            url=f"/tenants/{tenant_id}/execute",
+            tenant_id=tenant_id,
+        ):
+            result = _execute(tenant_id, statement, placement, catalog)
+        status = 200
+        return result
+    except Exception as exc:
+        status = getattr(exc, "status_code", 500)
+        raise
+    finally:
+        # Only for a valid tenant ID: dimensions must never come from arbitrary input.
+        if TENANT_ID.fullmatch(tenant_id):
+            metrics.emit("mtdb/worker", {"TenantId": tenant_id},
+                         metrics.request_values(status, started), status=status)
+
+
+def _execute(
+    tenant_id: str, statement: Statement, placement: PlacementClient, catalog: TenantCatalog
 ) -> dict:
     path, lease = _guard(tenant_id, placement, catalog)
     with _lock_for(tenant_id):
@@ -361,6 +502,9 @@ def execute(
             # sqlite3 rejects multiple statements in one execute() call.
             cursor = conn.execute(statement.sql, statement.params)
             columns = [col[0] for col in cursor.description] if cursor.description else []
+            if cursor.description is None:
+                # No result set: a write. Replication lag is measured from here.
+                _last_write[tenant_id] = time.time()
             rows = cursor.fetchmany(MAX_ROWS + 1)
             if len(rows) > MAX_ROWS:
                 raise _error(

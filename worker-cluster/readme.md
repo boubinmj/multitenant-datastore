@@ -7,8 +7,11 @@ The worker cluster stores each tenant's data in its own SQLite file and runs SQL
 | CL-01 | Private network: VPC, one private subnet in one AZ, VPC endpoints | [infra/worker_cluster/network.py](infra/worker_cluster/network.py) |
 | CL-02 | S3 bucket for tenant snapshots, WAL segments and migrations | [infra/worker_cluster/storage.py](infra/worker_cluster/storage.py), [storage_layout.py](infra/worker_cluster/storage_layout.py) |
 | CL-03 | Worker HTTP API running as one ECS Fargate task | [service/](service/), [infra/worker_cluster/compute.py](infra/worker_cluster/compute.py) |
-| (temporary) | Stand-in `placement` and `tenants` tables until the control plane creates the real ones | [infra/worker_cluster/control_plane_standins.py](infra/worker_cluster/control_plane_standins.py), [service/app/placement.py](service/app/placement.py), [service/app/tenants.py](service/app/tenants.py) |
+| Control-plane tables | Uses the control plane's `mtdb-dev-placement` and `mtdb-dev-tenants` tables (imported, not created) | [infra/worker_cluster/worker_cluster_stack.py](infra/worker_cluster/worker_cluster_stack.py), [service/app/placement.py](service/app/placement.py), [service/app/tenants.py](service/app/tenants.py) |
 | Query-task guards | Lease + epoch check, ACTIVE check, `mode=rw`, authorizer, timeout/row/size limits | [service/app/main.py](service/app/main.py) |
+| CL-07 | Litestream replication of each owned tenant to `gen-{epoch}`, per-tenant KMS | [service/app/replication.py](service/app/replication.py) |
+| CL-13 | Point-in-time restore command, nightly restore + `integrity_check`, RPO / RTO measurement | [service/app/pitr.py](service/app/pitr.py), [service/app/verify_backups.py](service/app/verify_backups.py), [infra/worker_cluster/backup_verifier.py](infra/worker_cluster/backup_verifier.py), [scripts/rpo_probe.py](scripts/rpo_probe.py) |
+| CL-14 | Per-tenant metrics (latency, errors, DB size, replication lag, lease age), X-Ray traces of router → worker, CloudWatch dashboard | [service/app/metrics.py](service/app/metrics.py), [service/app/tracing.py](service/app/tracing.py), [infra/worker_cluster/tracing.py](infra/worker_cluster/tracing.py), [infra/worker_cluster/dashboard.py](infra/worker_cluster/dashboard.py) |
 
 ### Layout
 
@@ -22,23 +25,24 @@ worker-cluster/
 
 - **Network** The VPC has no internet gateway and no NAT. Resources inside it reach AWS services only through VPC endpoints:
   - Gateway endpoints (free): S3 and DynamoDB. S3 is also needed for image pulls, because ECR stores image layers in S3.
-  - Interface endpoints: ECR API, ECR Docker registry and CloudWatch Logs.
+  - Interface endpoints: ECR API, ECR Docker registry, CloudWatch Logs and X-Ray (CL-14).
 - **Storage** A private bucket encrypted with the AWS managed key (`aws/s3`), which only accepts HTTPS requests. Keys are laid out like this:
   ```
-  tenants/{tenant_id}/gen-{epoch}/snapshots/
-  tenants/{tenant_id}/gen-{epoch}/wal/
+  tenants/{tenant_id}/gen-{epoch}/ltx/...   (written by Litestream, see Replication)
   migrations/v{n}/
   ```
   A lifecycle rule deletes objects tagged `generation-state=retired` after 30 days.
 - **Worker service (CL-03).** One Fargate task (0.25 vCPU, 512 MiB) in the private subnet, with no public IP. Port 8080 accepts traffic only from inside the VPC. The task role can read and write `tenants/*` and can only read `migrations/*`. Logs go to CloudWatch and are kept for one week.
 
-### Control-plane tables (temporary)
+### Control-plane tables
 
-Each query task needs to know whether it owns a tenant and whether the tenant is active. The control plane's `placement` and `tenants` tables record this (see the architecture diagram). Until those tables exist, this stack creates stand-in DynamoDB tables with the same shape. The deployed task reaches them through the DynamoDB gateway endpoint and is allowed only `GetItem` and `UpdateItem` on each.
+Each query task needs to know whether it owns a tenant and whether the tenant is active. The control plane's tables record this. They're defined in `controller/infra/control_plane/` and documented in [docs/interfaces/tenants-table.md](../docs/interfaces/tenants-table.md) and `placement-table.md`. This stack imports them by name (`mtdb-dev-tenants`, `mtdb-dev-placement`) and never creates or deletes them. The deployed task reaches them through the DynamoDB gateway endpoint.
 
-`tenants` holds `tenant_id` (partition key) and `status` (`ACTIVE`, `SUSPENDED`, ...). Client: [service/app/tenants.py](service/app/tenants.py).
+**Deploy order:** this stack first, then the control plane stack. This stack publishes `/mtdb/dev/worker-cluster/{vpc-id,private-subnet-id,cluster-name,service-name}` in SSM, and the control plane reads them at deploy time.
 
-`placement`:
+`tenants` (read-only for the worker, `GetItem`): `status` for the ACTIVE guard and `kms_key_arn` for backups. Client: [service/app/tenants.py](service/app/tenants.py).
+
+`placement` (`GetItem` and `UpdateItem`):
 
 | Attribute | Type | Meaning |
 |---|---|---|
@@ -46,8 +50,7 @@ Each query task needs to know whether it owns a tenant and whether the tenant is
 | `owner_task` | S | Owning task's ID; absent when nobody owns the tenant |
 | `epoch` | N | +1 on every acquire; never reset. Matches `gen-{epoch}` in S3 |
 | `lease_until` | N | Lease expiry, Unix time in milliseconds |
-
-This protocol is a **proposal** and still needs to be agreed with the control plane owner.
+| `owner_addr` | S | Owner's `ip:port`, used by the router |
 
 Worker code goes through `get_placement_client()` in [service/app/placement.py](service/app/placement.py), which provides:
 
@@ -58,21 +61,140 @@ Worker code goes through `get_placement_client()` in [service/app/placement.py](
 
 All of these use conditional writes, so two tasks can never both own a tenant.
 
-**Switching to the real tables.** Nothing in the worker code names a table directly. To switch:
+Nothing in the worker code names a table or attribute directly. If the control plane renames an attribute, set `PLACEMENT_*_ATTR` or `TENANTS_*_ATTR` in the container environment in [compute.py](infra/worker_cluster/compute.py).
 
-1. In [worker_cluster_stack.py](infra/worker_cluster/worker_cluster_stack.py), replace `ControlPlaneStandins(...)` with `dynamodb.Table.from_table_name(...)` for each table, or `from_table_arn(...)` if a table is in another region or account. Then delete `infra/worker_cluster/control_plane_standins.py`.
-2. If the real tables use different attribute names, add `PLACEMENT_KEY_ATTR`, `PLACEMENT_OWNER_ATTR`, `PLACEMENT_EPOCH_ATTR`, `PLACEMENT_LEASE_ATTR`, `TENANTS_KEY_ATTR` or `TENANTS_STATUS_ATTR` to the container environment in [compute.py](infra/worker_cluster/compute.py).
-3. Once the control plane assigns owners and creates tenants, `POST /tenants/{id}` should stop acquiring the lease and registering the tenant itself (see below). Then remove `dynamodb:UpdateItem` from the `TenantStatus` policy.
+### Replication (Litestream)
+
+The worker copies every tenant it owns to S3 continuously with [Litestream](https://litestream.io) v0.5.18. Changes are pushed about once a second to `s3://<tenant bucket>/tenants/{id}/gen-{epoch}/`. Code: [service/app/replication.py](service/app/replication.py).
+
+#### Dynamic configuration: how it works
+
+**The problem.** Tenants are added and removed while the task is running, and each tenant needs its own S3 path (its `gen-{epoch}`) and possibly its own KMS key. Litestream reads its config file once at startup and can't reload it. Its directory-watch mode (`dir:` + `watch: true`) does pick up new files, but it uses **one** replica path and **one** KMS key for the whole directory, so it can't do per-tenant paths or keys.
+
+**The approach: one Litestream process per tenant, managed by the worker.** Each process is a child of the worker in the same container, not a separate sidecar container.
+
+| Event | What the worker does |
+|---|---|
+| Tenant created on this task (`POST /tenants/{id}`) | Writes `/data/litestream/{id}.yml` and starts `litestream replicate -config /data/litestream/{id}.yml` |
+| Lease lost (failed renew, takeover, or found expired by a request) | Sends SIGTERM to that tenant's process **right away** and deletes its config. The process is reaped later; the request isn't held up |
+| Epoch changes | Stops the old process and starts a new one pointed at the new `gen-{epoch}` |
+| Every heartbeat (10 s) | Reconciles: starts processes for held leases that have none (or whose process crashed), stops processes for tenants no longer held, and kills processes that ignored SIGTERM for 35 s |
+| Task shutdown | SIGTERM to every process, then waits for Litestream's final sync (up to 30 s). Only then are leases released. The container's stop timeout is 60 s to allow for this |
+
+Each per-tenant config file looks like this (JSON, which is valid YAML):
+
+```json
+{"dbs": [{"path": "/data/tenants/acme.db",
+          "replica": {"type": "s3", "bucket": "<tenant bucket>", "path": "tenants/acme/gen-3",
+                      "region": "us-east-2", "sync-interval": "1s",
+                      "sse-kms-key-id": "<key, if any>"}}]}
+```
+
+**Why one process per tenant.** It's the only setup that gives each tenant its own path and key without restarting replication for *every* tenant whenever one changes. Stopping one process is also the most direct way to make a stale owner stop writing to S3. The cost is one process per tenant, so how many tenants fit in a 512 MiB task still needs to be measured.
+
+**Fencing.** Each owner writes only under its own `gen-{epoch}`. If an old owner's process hasn't exited yet, its last writes go to the old generation and can never mix with the new owner's.
+
+#### Encryption keys (per-tenant KMS)
+
+The worker picks each tenant's key in this order:
+
+1. The tenant's own key: the `kms_key_arn` attribute on its `tenants` item (the attribute name can be changed with `TENANTS_KMS_KEY_ATTR`).
+2. A default key: `LITESTREAM_DEFAULT_KMS_KEY_ID` in the container environment.
+3. Neither: the bucket's default encryption (the AWS managed `aws/s3` key).
+
+The control plane's provision workflow (CP-05) creates one key per tenant, tagged `mtdb:tenant_id`, and saves it as `kms_key_arn` **before** it calls `POST /tenants/{id}`, so replication starts with the right key. The task role (`TenantBackupKeys` in [compute.py](infra/worker_cluster/compute.py)) has `kms:GenerateDataKey` and `kms:Decrypt` on keys with that tag, and only through S3 (`kms:ViaService`). No KMS VPC endpoint is needed, because S3 calls KMS on the worker's behalf. A `LITESTREAM_DEFAULT_KMS_KEY_ID` key must carry the same tag, or it needs its own grant.
+
+The key is read once, when a tenant's replicator starts. A key change on the tenants row takes effect the next time replication restarts (new epoch, crash, or task restart).
+
+#### What other components can rely on
+
+- **Call order.** Write `kms_key_arn` first, then `POST /tenants/{id}`. The worker takes the lease, creates the file, and starts replicating at once. Mark the tenant ACTIVE afterwards.
+- **Where a tenant's backup is.** `s3://<TenantBucketName>/tenants/{id}/gen-{epoch}/`, where `epoch` is the epoch of the lease the owner held. Each epoch gets its own prefix, so a tenant's most recent data is in its highest `gen-*`. Litestream's own layout (LTX files) sits under it; read it with `litestream restore`, not by hand.
+- **Losing a tenant stops its uploads.** When this task loses a lease, it sends SIGTERM to that tenant's Litestream at once. A stale owner can only ever write to its own, older `gen-{epoch}`.
+- **Clean shutdown loses nothing; a crash can lose about 1 s.** On SIGTERM the worker waits for the final sync before releasing leases. If the task is killed outright, writes from the last sync interval are lost, and the leases are only freed when they expire (30 s).
+- **Not built yet:** restoring on takeover (a new owner starts empty; see Known limitations), and tagging old generations `generation-state=retired`.
+
+#### Settings
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `TENANT_BUCKET_NAME` | set by CDK | Bucket to replicate to. **If unset, replication is off** (for example under `docker compose`) |
+| `TENANT_BUCKET_REGION` | set by CDK | Bucket region |
+| `LITESTREAM_SYNC_INTERVAL` | `1s` | How often changes are pushed |
+| `LITESTREAM_DEFAULT_KMS_KEY_ID` | unset | Fallback KMS key |
+| `LITESTREAM_CONFIG_DIR` | `/data/litestream` | Where per-tenant config files are written |
+
+Litestream's retention deletes old files, so the task role has `s3:DeleteObject` on `tenants/*`.
+
+### Backup checks and restores (CL-13)
+
+**Point-in-time restore.** Restores one tenant's backup into a local file and never touches the live tenant. It runs in the worker image, which has `litestream`, using your AWS credentials. Run from the repo root:
+
+```
+make cluster-pitr BUCKET=<TenantBucketName> TENANT=acme LIST=1                  # generations + time spans
+make cluster-pitr BUCKET=<TenantBucketName> TENANT=acme                         # latest -> ./acme-restored.db
+make cluster-pitr BUCKET=<TenantBucketName> TENANT=acme AT=2026-12-14T15:04:05Z  # as of that time (UTC)
+```
+
+With `AT`, it uses the newest generation that had started by then. How far back it can go depends on how much history Litestream keeps in that generation. Asking for an earlier time fails rather than guessing.
+
+**Nightly check.** At 07:00 UTC an EventBridge rule runs a one-off Fargate task in the worker subnet (`python -m app.verify_backups`). For a random sample of 5 tenants (`VERIFY_SAMPLE_SIZE`), plus any listed in `VERIFY_ALWAYS`, it restores the newest generation and runs the full `PRAGMA integrity_check`. Each tenant produces one CloudWatch metrics line (Embedded Metric Format, namespace `mtdb/backups`, no new VPC endpoint needed):
+
+| Metric | Meaning |
+|---|---|
+| `VerifyFailed` | 1 if the restore or `integrity_check` failed. The alarm fires on any |
+| `RestoreSeconds` | Restore time: the restore part of RTO |
+| `DatabaseBytes` | Size of the restored database |
+| `BackupAgeSeconds` | Time since the generation was last uploaded to. High means the tenant is idle or replication stopped |
+
+To run it now, use the command in the stack output `RunBackupVerifier`. Results are in the `verify` log stream; query by `tenant_id` in Logs Insights. The task can only read the bucket and decrypt through S3.
+
+**RPO.** RPO is the time from an acknowledged write to its upload to S3: that's what a crashed worker loses. `make cluster-rpo BUCKET=<TenantBucketName> TENANT=acme` writes 30 rows through the edge API (SDK login in `MTDS_API_URL` / `MTDS_USERNAME` / `MTDS_PASSWORD`) and times each one's upload. Use a tenant nobody else writes to. A clean shutdown loses nothing, because the worker waits for Litestream's final sync.
+
+**RTO.** RTO is the time from losing a task to serving its tenant again: lease expiry (30 s after a crash, 0 after a clean shutdown) + reassignment + restore. Reassignment is manual until CP-07 exists. Measure the restore with the nightly check's `RestoreSeconds` or the worker log (`restoring` → `restored`).
+
+**Measured** (fill in after running; tenant sizes from `DatabaseBytes`):
+
+| What | Result | How | Date |
+|---|---|---|---|
+| RPO p50 / p95 / max | | `make cluster-rpo` | |
+| Restore time, small tenant | | Nightly check `RestoreSeconds` | |
+| Restore time, 100 MiB tenant | | Nightly check `RestoreSeconds` | |
+| RTO after a clean shutdown | | Runbook Test 3: stop to first successful query | |
+
+### Observability (CL-14)
+
+**Where to look.** The stack output `DashboardUrl` opens the `<stack>-tenants` CloudWatch dashboard, with one line per tenant on every graph. For traces, open the X-Ray console's **Trace Map** or **Traces** and filter with `annotation.tenant_id = "acme"`.
+
+**Metrics.** The worker and router print [Embedded Metric Format](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Embedded_Metric_Format.html) lines to their logs, and CloudWatch turns those lines into metrics. Because of that, the VPC doesn't need a CloudWatch monitoring endpoint. The lines can also be queried in Logs Insights. Every metric has the dimension `TenantId`. Code: [service/app/metrics.py](service/app/metrics.py).
+
+| Namespace | Metric | When | Meaning |
+|---|---|---|---|
+| `mtdb/router` | `LatencyMs` | Every request | Time spent in the router, including placement lookup, retries and the worker. This is the latency clients see, minus the edge |
+| `mtdb/router` | `Requests`, `Errors`, `ClientErrors` | Every request | Count of requests; `Errors` counts 5xx responses and `ClientErrors` counts 4xx. Error rate = `Errors / Requests` |
+| `mtdb/worker` | `LatencyMs`, `Requests`, `Errors`, `ClientErrors` | Every request | The same, inside the worker (guards + SQLite) |
+| `mtdb/worker` | `DatabaseBytes` | Every heartbeat (10 s) | Size of `{id}.db` plus `-wal` and `-shm` |
+| `mtdb/worker` | `ReplicationLagSeconds` | Every heartbeat | How long the newest write has waited for an upload to `gen-{epoch}`; 0 once one at or after it exists. S3 times are whole seconds, so it reads 0 for anything under about a second |
+| `mtdb/worker` | `LeaseAgeSeconds` | Every heartbeat | Time since this task took the tenant. Resets on takeover |
+| `mtdb/worker` | `LeaseRemainingSeconds` | Every heartbeat | Time until `lease_until`. Normally 20–30 s; nearing 0 means renewals are failing |
+
+Request metrics are only emitted for valid tenant IDs, so arbitrary input never becomes a dimension. Set `METRICS_ENABLED=0` to turn them off.
+
+**Traces.** Each request becomes an X-Ray segment: `tenant-router` in the router and `tenant-worker` in the worker. The router continues the ALB's `X-Amzn-Trace-Id`. Its call to the worker is a remote subsegment, and it passes the trace header on, so one trace shows router → worker, and the trace map links the two services. Because botocore is patched, the DynamoDB placement and tenants reads show up as subsegments. Each segment is annotated with `tenant_id`, and every request is recorded (no sampling) because the service is demo-sized. Code: [service/app/tracing.py](service/app/tracing.py).
+
+Segments go over UDP to an X-Ray daemon sidecar in the same task (`127.0.0.1:2000`). The daemon sends them on through the X-Ray VPC endpoint. The daemon's image is rebuilt from [infra/xray-daemon/Dockerfile](infra/xray-daemon/Dockerfile) as a CDK asset, because the tasks have no internet access and can't pull it from public ECR. The sidecar isn't essential, so if it dies only the traces are lost. Tracing is on only when `XRAY_ENABLED=1`, which CDK sets. Under `docker compose` and in tests it's a no-op.
+
+**Cost.** The X-Ray interface endpoint is about $7/month. Traces and EMF metrics are a few cents a day at demo traffic, but each tenant adds custom metrics (about 11 per tenant).
 
 ### Worker API
 
 | Method | Path | Body | Result |
 |---|---|---|---|
 | `GET` | `/health` | | `{"status": "ok", "task_id": "..."}` |
-| `POST` | `/tenants/{id}` | | **Stand-in for control-plane provisioning:** takes the tenant's lease, registers it as `ACTIVE` if new, and creates `{id}.db` in WAL mode. Returns `201` with `owner_task` and `epoch` |
+| `POST` | `/tenants/{id}` | | Called by the control plane's provision workflow (CP-05). Takes the tenant's lease, creates `{id}.db` in WAL mode and starts replicating it. Doesn't write the tenants row: the tenant can't run SQL until the control plane marks it `ACTIVE`. Returns `201` with `owner_task`, `owner_addr` and `epoch` |
 | `POST` | `/tenants/{id}/execute` | `{"sql": "...", "params": [...] or {...}}` | `{"columns": [...], "rows": [...], "rowcount": n}` |
 
-Errors look like `{"detail": {"code": "WRONG_OWNER", "message": "..."}}`. The router should act on `code`.
+Errors use the edge format, `{"error": {"code": "WRONG_OWNER", "message": "...", "request_id": "..."}}`. The router passes them through unchanged, except `WRONG_OWNER`, which it retries itself.
 
 **Guards on every `/execute` request**, in this order:
 
@@ -100,7 +222,7 @@ Errors look like `{"detail": {"code": "WRONG_OWNER", "message": "..."}}`. The ro
 | 400 | `INVALID_TENANT_ID` | Tenant ID fails the allowlist |
 | 400 | `SQL_ERROR` | SQLite error, denied by the authorizer, or more than one statement |
 | 400 | `ROW_LIMIT` | Result has more than `MAX_ROWS` rows; add a `LIMIT` |
-| 403 | `TENANT_NOT_ACTIVE` | Tenant is suspended or not in `tenants` |
+| 403 | `TENANT_NOT_ACTIVE` | Tenant is still provisioning, suspended, or not in `tenants` |
 | 404 | `TENANT_NOT_FOUND` | This task owns the tenant but has no file for it |
 | 408 | `STATEMENT_TIMEOUT` | Statement ran longer than the timeout and was rolled back |
 | 409 | `WRONG_OWNER` | This task doesn't hold the tenant's lease at the current epoch. The router should look up the owner again and retry |
@@ -146,6 +268,8 @@ Then, from another terminal:
 ```
 curl localhost:8080/health
 curl -X POST localhost:8080/tenants/acme
+# Locally there's no control plane, so mark the tenant ACTIVE yourself:
+docker compose exec worker python -c "import boto3; boto3.client('dynamodb', endpoint_url='http://dynamodb:8000').put_item(TableName='tenants', Item={'tenant_id': {'S': 'acme'}, 'status': {'S': 'ACTIVE'}})"
 curl -X POST localhost:8080/tenants/acme/execute \
   -H 'content-type: application/json' \
   -d '{"sql": "CREATE TABLE t (x INTEGER)"}'
@@ -199,7 +323,7 @@ cdk bootstrap        # once per account, in us-east-2
 cdk deploy
 ```
 
-The stack outputs `VpcId`, `PrivateSubnetId`, `TenantBucketName`, `ClusterName`, `ServiceName`, `PlacementTableName` and `TenantsTableName`. To check the deploy worked:
+The stack outputs `VpcId`, `PrivateSubnetId`, `TenantBucketName`, `ClusterName`, `ServiceName`, `PlacementTableName`, `TenantsTableName`, `RouterAlbDns`, `EdgeDataPlaneContext`, `DashboardUrl` and `RunBackupVerifier`, and writes the SSM parameters the control plane needs. Deploy the control plane stack after this one. To check the deploy worked:
 
 1. In the ECS console, open the cluster and confirm the service's task is **RUNNING**.
 2. In CloudWatch Logs, open the stack's log group (stream prefix `worker`) and look for `Uvicorn running on http://0.0.0.0:8080`.
@@ -217,9 +341,11 @@ cdk destroy
 
 ### Known limitations
 
-- **Tenant databases are lost when the task is replaced** (deploy, crash or restart). The `.db` files live on the task's temporary disk, and nothing uploads snapshots or WAL segments to S3 yet.
-- **No access from outside the VPC.** There's no load balancer or public endpoint yet.
+- **Reassignment is manual.** `POST /tenants/{id}` restores the newest backup, but nothing calls it automatically when a task is replaced until the placement controller (CP-07) exists. After a deploy or crash, tenants are unavailable (`503 TENANT_UNAVAILABLE`) until they're reassigned.
+- **Replication doesn't run locally.** `docker compose` sets no bucket, so replication is off.
+- **Litestream's behavior on SIGTERM isn't fully confirmed.** Its docs say it does a final sync on "a shutdown signal" without naming which signals. Check the logs on the first real shutdown.
+- **No direct access from outside the VPC.** Clients go through the edge API, its VPC link and the router's internal ALB.
 - **One task, one AZ.** No high availability, and there's an outage during each deploy.
 - **No authentication on the API.** Anything inside the VPC can call it.
-- **The lease is checked before a statement, not during it.** A statement already running when the lease is lost can still finish. The S3 `gen-{epoch}` prefixes are meant to stop such a stale owner's writes from reaching durable storage, once uploads exist.
+- **The lease is checked before a statement, not during it.** A statement already running when the lease is lost can still finish. Its last writes can only reach its own, older `gen-{epoch}` prefix in S3, never the new owner's.
 - **Each `/execute` makes two DynamoDB reads** (placement and tenants), with no caching.

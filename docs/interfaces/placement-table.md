@@ -78,8 +78,8 @@ leases, so another task can take over without waiting 30 s.
   `lease_until` is in the future, and otherwise returns `503 TENANT_UNAVAILABLE` after a
   short retry.
 - **Control plane** reads `owner_task` for the tenant API (CP-04). It never edits an item
-  by hand and never deletes one. Any future placement controller goes through the same
-  conditional writes.
+  by hand and never deletes one. The placement controller (CP-07) only reads it; it moves a
+  tenant by asking the workers to drain and adopt ([placement-controller.md](placement-controller.md)).
 
 ## Why this is safe
 
@@ -93,6 +93,9 @@ leases, so another task can take over without waiting 30 s.
 1. **Who acquires?** Today the worker acquires on `POST /tenants/{id}` (a stand-in). Should a
    control-plane placement controller assign tenants instead, or do workers keep claiming
    them?
+   *Proposed in CP-07 ([placement-controller.md](placement-controller.md)):* the controller
+   chooses, the workers keep making every lease write, and a worker acquires only when told
+   to (`POST /tenants/{id}` from provisioning, `adopt` from a move).
 2. **`owner_addr`** was added by the cluster for the router. Keep it in the protocol?
 3. **Clock skew.** Expiry is judged by each caller's own clock, so this relies on clocks
    within ~2 s (the safety margin). Fargate tasks sync with Amazon Time Sync, so this
