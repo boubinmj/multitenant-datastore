@@ -1,5 +1,5 @@
-"""Control-plane CDK stack: catalog tables (CP-02, CP-03), the placement controller (CP-07) and
-the tenant API with its workflows (CP-04, CP-05)."""
+"""Control-plane CDK stack: catalog tables (CP-02, CP-03), the placement controller
+(CP-07, CP-08), the tenant API with its workflows (CP-04 to CP-06) and the work queues (CP-10)."""
 
 from aws_cdk import Stack
 from constructs import Construct
@@ -8,6 +8,7 @@ from control_plane.placement_controller import PlacementController
 from control_plane.placement_table import PlacementTable
 from control_plane.tenant_api import TenantApi
 from control_plane.tenants_table import TenantsTable
+from control_plane.work_queues import WorkQueues
 
 
 class ControlPlaneStack(Stack):
@@ -29,3 +30,6 @@ class ControlPlaneStack(Stack):
             placement_table=self.placement.table,
             assign_function=self.placement_controller.assign,
         )
+        # CP-10: migrations-q / maintenance-q with DLQs. Producers (CP-11, CP-12) and consumers
+        # (CL-11, CL-12) add their own grants.
+        self.work_queues = WorkQueues(self, "WorkQueues")

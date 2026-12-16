@@ -25,6 +25,13 @@ CDK app in `controller/infra` (stack `ControlPlaneStack`, us-east-2).
   Code in `infra/control_plane/placement_controller.py` and `infra/lambdas/placement/`. The
   10-minute schedule is off until the workers can drain; turn it on with
   `-c placementRebalanceEnabled=true`.
+- CP-10 work queues: `mtdb-dev-migrations-q` (CP-11 -> CL-11) and `mtdb-dev-maintenance-q`
+  (CP-12 -> CL-12), each with a DLQ (`-dlq`, after 5 receives, kept 14 days) and an alarm when
+  the DLQ holds a message (`mtdb-dev-*-dlq-depth`). URLs and ARNs in SSM under
+  `/mtdb/dev/control-plane/`. Message format, consumer rules and the DLQ runbook (migration jobs are retried
+  through CP-11, never bulk redriven) in
+  [docs/interfaces/work-queues.md](../docs/interfaces/work-queues.md).
+  Code in `infra/control_plane/work_queues.py`. No producer or consumer is wired yet.
 
 ```sh
 make controller-test     # synth assertions, no AWS needed
