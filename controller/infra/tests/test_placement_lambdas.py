@@ -602,7 +602,7 @@ class World:
         if worker == "target":
             self.target_since = self.clock.now
             if self.restore_seconds > timeout:
-                raise move_tenant.NoAnswer("timed out")
+                raise move_tenant.NoAnswer("timed out", timed_out=True)
             self._settle()
             if self.holder is None:
                 return 500, {"error": {"code": "RESTORE_FAILED"}}
@@ -779,3 +779,91 @@ def test_rollback_gives_up_after_the_window_when_nobody_owns_it(clock, monkeypat
     assert out["outcome"] == move_tenant.ORPHANED
     assert "kept failing" in out["detail"]
     assert 150 <= clock.now <= 190  # waited about the window, not forever
+
+
+# ---- move_tenant: a timeout is not a "no" ------------------------------------------------
+
+
+def test_final_target_probe_that_times_out_is_pending_not_orphaned(clock, monkeypatch):
+    # The target's first adopt fails, the source never gets the tenant back, and the final
+    # adopt on the target times out. It may hold the lease, or that very adopt may have taken
+    # it and started a restore: unknown, so reconcile it instead of calling it orphaned.
+    def script(url, body, timeout):
+        if url.endswith("/drain"):
+            return 200, {"released": True}
+        if "10.0.0.2" in url:  # target
+            if not any("10.0.0.2" in u for u in seen):
+                seen.append(url)
+                return 500, {"error": {"code": "RESTORE_FAILED"}}
+            raise move_tenant.NoAnswer("timed out", timed_out=True)
+        return 409, {"error": {"code": "WRONG_OWNER"}}  # source: someone holds it
+
+    seen = []
+    monkeypatch.setattr(move_tenant, "post_json", script)
+    out = move_tenant.lambda_handler({
+        "tenant_id": "acme-corp", "from_addr": "10.0.0.1:8080", "from_task": "t",
+        "from_epoch": EPOCH, "to_addr": "10.0.0.2:8080",
+    })
+    assert out["outcome"] == move_tenant.ADOPT_PENDING
+    assert out["reconcile_more"] is True
+    assert "target did not answer its last adopt in time" in out["detail"]
+
+
+def test_source_adopt_back_that_times_out_is_pending(clock, monkeypatch):
+    # The drain got no answer (target never asked) and every adopt-back on the source times
+    # out: the source may have re-acquired and be restoring.
+    def script(url, body, timeout):
+        raise move_tenant.NoAnswer("timed out", timed_out=True)
+
+    monkeypatch.setattr(move_tenant, "post_json", script)
+    out = move_tenant.lambda_handler({
+        "tenant_id": "acme-corp", "from_addr": "10.0.0.1:8080", "from_task": "t",
+        "from_epoch": EPOCH, "to_addr": "10.0.0.2:8080",
+    })
+    assert out["outcome"] == move_tenant.ADOPT_PENDING
+    assert out["target_asked"] is False
+    assert "source did not answer" in out["detail"]
+
+
+def test_reconcile_keeps_a_timed_out_target_pending(clock, monkeypatch):
+    def script(url, body, timeout):
+        if "10.0.0.2" in url:
+            raise move_tenant.NoAnswer("timed out", timed_out=True)
+        return 409, {"error": {"code": "WRONG_OWNER"}}
+
+    monkeypatch.setattr(move_tenant, "post_json", script)
+    out = move_tenant.lambda_handler({
+        "tenant_id": "acme-corp", "from_addr": "10.0.0.1:8080", "from_task": "t",
+        "from_epoch": EPOCH, "to_addr": "10.0.0.2:8080", "outcome": "adopt_pending",
+        "detail": "x", "target_asked": True, "reconcile_attempts": 0,
+    })
+    assert out["outcome"] == move_tenant.ADOPT_PENDING
+    assert out["reconcile_attempts"] == 1
+
+
+def test_post_json_marks_a_timeout_but_not_a_refused_connection():
+    release = threading.Event()
+
+    class Slow(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            release.wait(5)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(move_tenant.NoAnswer) as slow:
+            move_tenant.post_json(
+                f"http://127.0.0.1:{server.server_address[1]}/x", {}, timeout=0.2
+            )
+        assert slow.value.timed_out is True
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+
+    with pytest.raises(move_tenant.NoAnswer) as refused:
+        move_tenant.post_json(f"http://{_closed_port()}/x", {}, timeout=1)
+    assert refused.value.timed_out is False

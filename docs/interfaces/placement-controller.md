@@ -91,15 +91,17 @@ The plan gives `{"tenant_id", "from_addr", "from_task", "from_epoch", "to_addr"}
    So the controller asks the source again every 10 s for up to 180 s. When the window ends, it
    sends the target one more `adopt` (only if the target was asked in step 2): `200` means the
    target finished late and owns the tenant (`moved`). `503` means its restore is **still
-   running**, so the move is `adopt_pending`, not `orphaned` (the same if the source answered
-   its last adopt-back with `503`). Anything else is `orphaned`.
+   running**, and a **timeout** means nobody knows: the target may hold the lease, or that last
+   `adopt` may itself have taken it and started a restore. Both make the move `adopt_pending`,
+   not `orphaned` (the same if the source's last adopt-back answered `503` or timed out).
+   Only an error answer or a refused connection from both ends it as `orphaned`.
 5. **Reconcile** an `adopt_pending` move: the workflow waits 30 s and calls the Lambda again
    with the pending output, up to 20 times (about 10 minutes). Each call sends `adopt` to the
    **source first**: `200` means the target's restore failed and released the lease, and the
    source took the tenant back (`rolled_back`). Asking the source first means a target that
    released is never asked to restore again. If the source answers `409 WRONG_OWNER`, the
    **target** is asked: `200` is `moved`, `409 WRONG_OWNER` is `owner_changed` (a third task
-   holds it), and `503` or no answer stays `adopt_pending`. When the attempts run out it stays
+   holds it), and `503`, a timeout or no answer stays `adopt_pending`. When the attempts run out it stays
    `adopt_pending` with `reconcile_more: false`, logged at ERROR, for an operator or the orphan
    sweep (CP-09).
 
@@ -110,8 +112,8 @@ The plan gives `{"tenant_id", "from_addr", "from_task", "from_epoch", "to_addr"}
 | `drain_refused` | drain answered anything else | source still owns it at `e` |
 | `moved` (late) | target timed out, then finished restoring; found out by the last adopt to the target | target owns it; `detail` says so |
 | `rolled_back` | target failed, source adopted back (possibly after waiting for the target to release, or in a reconcile call) | source owns it (`e+2` if the target had acquired first, `e+1` if only the source re-acquired, `e` if it never released) |
-| `adopt_pending` | a restore was still running (`503`) when the rollback window ended | not final: the restoring task holds the lease. Reconciled as above; `reconcile_more: false` once the attempts are used up (logged at ERROR) |
-| `orphaned` | nobody adopted, also after the rollback wait, and no restore is running (or the source could not be reached to confirm it kept the tenant) | possibly no owner until failover / orphan sweep (CP-08, CP-09). Logged at ERROR |
+| `adopt_pending` | a restore was still running (`503`), or the last `adopt` timed out, when the rollback window ended | not final: the restoring task holds the lease. Reconciled as above; `reconcile_more: false` once the attempts are used up (logged at ERROR) |
+| `orphaned` | nobody adopted, also after the rollback wait, and every last `adopt` got an error answer or a refused connection (or the source could not be reached to confirm it kept the tenant) | possibly no owner until failover / orphan sweep (CP-08, CP-09). Logged at ERROR |
 
 Every output also has `target_asked` (the target got an `adopt` in step 2),
 `reconcile_attempts` and `reconcile_more` (true only for `adopt_pending` with attempts left).

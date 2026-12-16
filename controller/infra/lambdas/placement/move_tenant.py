@@ -29,17 +29,19 @@ Outcomes (the step never raises for a worker answer, so one bad move doesn't sto
   ROLLBACK_WINDOW_SECONDS. Then the target is asked once more: if it answers 200 it finished
   late and the outcome is `moved`.
 - `adopt_pending`: after that wait a restore is still running (the target, or the source on
-  its adopt-back, answered 503). Not final: the restore may still succeed or fail and release
+  its adopt-back, answered 503), or that last adopt timed out (it may have taken the lease and
+  started a restore). Not final: the restore may still succeed or fail and release
   the lease. The workflow waits and calls this Lambda again with this output (reconcile, below)
   until the move settles or RECONCILE_MAX_ATTEMPTS is used up (then logged at ERROR).
-- `orphaned`: nobody adopted it, also after that wait, and no restore is running. The tenant
+- `orphaned`: nobody adopted it, also after that wait, and no restore is running (every last
+  adopt got an error answer or a refused connection). The tenant
   has no owner until failover / the orphan sweep (CP-08, CP-09) places it. Logged at ERROR.
 
 Reconcile (input has "outcome": "adopt_pending"): ask the source to take the tenant back first,
 so a target that released after a failed restore is never asked to restore again. 200 means
 `rolled_back`. If the source answers WRONG_OWNER, ask the target (if it was asked to adopt):
-200 means `moved`, 409 WRONG_OWNER means a third task owns it (`owner_changed`). A 503 from
-either, or no answer, keeps it `adopt_pending`.
+200 means `moved`, 409 WRONG_OWNER means a third task owns it (`owner_changed`). A 503 or a
+timeout from either, or no answer, keeps it `adopt_pending`.
 
 Input:  {"tenant_id", "from_addr", "from_task", "from_epoch", "to_addr"}  (one planned move),
         or an earlier `adopt_pending` output
@@ -79,6 +81,9 @@ ROLLED_BACK = "rolled_back"
 ADOPT_PENDING = "adopt_pending"
 ORPHANED = "orphaned"
 
+# Adopt results that leave the lease's holder unknown: settle them later, never as orphaned.
+UNSETTLED = ("restoring", "timed_out")
+
 
 # Rollback: how long to keep asking the source to take the tenant back (a timed-out target may
 # still be restoring and holding the lease), and how long to wait between asks.
@@ -96,7 +101,15 @@ class InvalidInput(Exception):
 
 
 class NoAnswer(Exception):
-    """Timeout, refused or reset: we don't know what the worker did."""
+    """Timeout, refused or reset: we don't know what the worker did.
+
+    `timed_out` is true when the call was sent but no answer came in time: the worker may
+    have acted on it (an adopt may have taken the lease and started a restore).
+    """
+
+    def __init__(self, message: str, *, timed_out: bool = False) -> None:
+        super().__init__(message)
+        self.timed_out = timed_out
 
 
 # Straight to the worker: never through an HTTP(S)_PROXY from the environment.
@@ -116,8 +129,10 @@ def post_json(url: str, body: dict, timeout: float) -> tuple[int, dict]:
             status, raw = resp.status, resp.read()
     except urllib.error.HTTPError as e:
         status, raw = e.code, e.read()
-    except (OSError, urllib.error.URLError) as e:
-        raise NoAnswer(str(e)) from e
+    except urllib.error.URLError as e:
+        raise NoAnswer(str(e), timed_out=isinstance(e.reason, TimeoutError)) from e
+    except OSError as e:  # TimeoutError (socket.timeout) while reading the answer, resets
+        raise NoAnswer(str(e), timed_out=isinstance(e, TimeoutError)) from e
     try:
         data = json.loads(raw) if raw else {}
     except ValueError:
@@ -148,16 +163,21 @@ def _check(event: dict) -> None:
 
 
 def _adopt(addr: str, tenant_id: str, from_epoch: int, timeout: float) -> tuple[str, Any]:
-    """('ok', epoch) | ('wrong_owner', None) | ('restoring', reason) | ('failed', reason).
+    """('ok', epoch) | ('wrong_owner', None) | ('restoring', reason) | ('timed_out', reason)
+    | ('failed', reason).
 
     503 is the worker contract's answer to a repeat adopt while this task's restore of the
-    tenant is still running: it holds the lease, but is not serving yet.
+    tenant is still running: it holds the lease, but is not serving yet. `timed_out` is not
+    known either way: the worker may hold the lease, and this very adopt may have started a
+    restore. Only `failed` (an error answer, or the connection refused) says it did not adopt.
     """
     try:
         status, body = post_json(
             f"http://{addr}/tenants/{tenant_id}/adopt", {"from_epoch": from_epoch}, timeout
         )
     except NoAnswer as e:
+        if e.timed_out:
+            return "timed_out", f"timed out: {e}"
         return "failed", f"no answer: {e}"
     if status == 200 and isinstance(body.get("epoch"), int):
         return "ok", body["epoch"]
@@ -239,13 +259,13 @@ def _recover(
     interval = float(os.environ.get("ROLLBACK_INTERVAL_SECONDS", str(ROLLBACK_INTERVAL_SECONDS)))
     deadline = _monotonic() + window
 
-    last, source_restoring = "no attempt", False
+    last, source_result = "no attempt", None
     while True:
         result, value = _adopt(source, tenant_id, epoch, adopt_timeout)
         if result == "ok":
             return done(ROLLED_BACK, value, detail=detail)
         last = "WRONG_OWNER" if result == "wrong_owner" else value
-        source_restoring = result == "restoring"
+        source_result = result
         if _monotonic() + interval >= deadline:
             break
         _sleep(interval)
@@ -253,21 +273,23 @@ def _recover(
     # The window is over. If the target was asked to adopt, its adopt is idempotent, so asking
     # again tells us its final state: 200 means it finished restoring and owns the tenant.
     # (If the drain got no answer the target was never asked: don't start a takeover here.)
-    value, target_restoring = "not asked", False
+    value, target_result = "not asked", None
     if target_asked:
-        result, value = _adopt(target, tenant_id, epoch, adopt_timeout)
-        if result == "ok":
+        target_result, value = _adopt(target, tenant_id, epoch, adopt_timeout)
+        if target_result == "ok":
             return done(MOVED, value, detail=f"{detail}; the target finished adopting late")
-        target_restoring = result == "restoring"
-    if target_restoring or source_restoring:
-        # A restore is still running and holds the lease. It may yet succeed (moved) or fail
-        # and release the lease (then the source must take the tenant back): don't call it
-        # orphaned. The workflow reconciles later.
-        who = "target" if target_restoring else "source"
-        return done(
-            ADOPT_PENDING,
-            detail=f"{detail}; the {who} is still restoring after the rollback window",
-        )
+    # A restore is still running (503), or an adopt timed out and may have taken the lease and
+    # started one. It may yet succeed (moved) or fail and release the lease (then the source
+    # must take the tenant back): don't call it orphaned. The workflow reconciles later.
+    for who, result, reason in (("target", target_result, value),
+                                ("source", source_result, last)):
+        if result in UNSETTLED:
+            what = ("is still restoring" if result == "restoring"
+                    else "did not answer its last adopt in time")
+            return done(
+                ADOPT_PENDING,
+                detail=f"{detail}; the {who} {what} after the rollback window ({reason})",
+            )
     return done(
         ORPHANED,
         detail=f"{detail}; source adopt-back kept failing ({last}) and the target "
