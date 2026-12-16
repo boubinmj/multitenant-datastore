@@ -53,7 +53,8 @@ def test_lambda_environment_points_at_tables_and_workflows(template):
 
 
 def test_two_named_state_machines(template):
-    template.resource_count_is("AWS::StepFunctions::StateMachine", 2)
+    # Plus the CP-07 rebalance workflow (tests/test_placement_controller.py).
+    template.resource_count_is("AWS::StepFunctions::StateMachine", 3)
     for name in (PROVISION_STATE_MACHINE_NAME, DELETE_STATE_MACHINE_NAME):
         template.has_resource_properties(
             "AWS::StepFunctions::StateMachine", {"StateMachineName": name}

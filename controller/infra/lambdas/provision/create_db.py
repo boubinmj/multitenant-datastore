@@ -3,7 +3,7 @@
 Runs INSIDE the worker VPC (the worker API on :8080 only accepts traffic from the VPC). Its one
 AWS call, a placement-table read, goes through the VPC's DynamoDB gateway endpoint.
 
-Tries `candidates` (from pick_owner) in order with `POST http://{addr}/tenants/{tenant_id}`:
+Tries `candidates` (from the CP-07 assign Lambda) in order with `POST http://{addr}/tenants/{tenant_id}`:
 - 201: the task took the lease and created `{tenant_id}.db`. Done.
 - 409 TENANT_EXISTS: the file is already on that task (an earlier attempt got this far). The
   worker answers this before it looks at the lease, so it does NOT mean the task owns the

@@ -16,8 +16,9 @@ for retries after a failed run (lambdas/tenant_api/handler.py, `start_workflow`)
 1. Per-tenant KMS key (kms:CreateKey, tagged `mtdb:tenant_id`). Its ARN is written to the
    tenants row right away, conditional on PROVISIONING and no key yet, so a retried run reuses
    the saved key instead of making a second one, and CP-06 can always find the key to delete.
-2. Assign an owner: `pick_owner` (outside the VPC) lists the worker tasks and ranks them, the
-   live owner first, then least loaded. STAND-IN for the CP-07 placement controller.
+2. Assign an owner: the CP-07 placement controller's assign Lambda (outside the VPC,
+   control_plane/placement_controller.py) ranks the worker tasks: live owner first, then least
+   loaded.
 3. `create_db` (inside the worker VPC) calls `POST /tenants/{id}` on the chosen task, which
    takes the lease and creates `{id}.db` (CL-06). An existing file (409 TENANT_EXISTS) counts
    as done only if the placement table shows that task holding a live lease.
@@ -31,7 +32,7 @@ and this key) and ScheduleKeyDeletion (7 days), then fails the run. The tenant s
 PROVISIONING with no key, so the client's next create starts `-r1` from a clean row. If the
 status moved on (DELETING), the key stays on the row for CP-06 to delete.
 Not rolled back: a .db file and lease already on a worker. The worker has no endpoint to drop
-them yet. While the lease is live, the next attempt reuses them (pick_owner puts the live owner
+them yet. While the lease is live, the next attempt reuses them (assign puts the live owner
 first; create_db accepts its 409 TENANT_EXISTS). Once the lease has lapsed, that task's file is
 stale: create_db skips it and places the tenant on another task, or fails with NoLiveLease.
 
@@ -56,14 +57,11 @@ from control_plane.tenants_table import ACTIVE, PROVISIONING
 
 LAMBDA_DIR = Path(__file__).resolve().parent.parent / "lambdas" / "provision"
 
-PICK_OWNER_FUNCTION_NAME = "mtdb-dev-provision-pick-owner"
 CREATE_DB_FUNCTION_NAME = "mtdb-dev-provision-create-db"
 
 # Published by the worker cluster stack (worker-cluster/infra), read here at deploy time.
 WORKER_VPC_ID_PARAMETER = "/mtdb/dev/worker-cluster/vpc-id"
 WORKER_SUBNET_ID_PARAMETER = "/mtdb/dev/worker-cluster/private-subnet-id"
-WORKER_CLUSTER_NAME_PARAMETER = "/mtdb/dev/worker-cluster/cluster-name"
-WORKER_SERVICE_NAME_PARAMETER = "/mtdb/dev/worker-cluster/service-name"
 WORKER_PORT = 8080
 
 KMS_TENANT_TAG = "mtdb:tenant_id"
@@ -92,7 +90,8 @@ def _key_arn() -> tasks.DynamoAttributeValue:
 
 
 class ProvisionSteps(Construct):
-    """The two step Lambdas and the workflow definition (`self.definition`).
+    """The create_db Lambda and the workflow definition (`self.definition`). PickOwner invokes
+    the placement controller's assign Lambda (CP-07), passed in as `assign_function`.
 
     The state machine itself stays in TenantApi under its CP-04 construct id, so a deploy updates
     the existing `mtdb-dev-provision-tenant` in place instead of replacing it.
@@ -105,57 +104,13 @@ class ProvisionSteps(Construct):
         *,
         tenants_table: dynamodb.ITable,
         placement_table: dynamodb.ITable,
+        assign_function: _lambda.IFunction,
     ) -> None:
         super().__init__(scope, construct_id)
         stack = Stack.of(self)
 
         # ---- Step Lambdas ----------------------------------------------------------------
         code = _lambda.Code.from_asset(str(LAMBDA_DIR), exclude=["__pycache__", "*.pyc"])
-        cluster_name = ssm.StringParameter.value_for_string_parameter(
-            self, WORKER_CLUSTER_NAME_PARAMETER
-        )
-        service_name = ssm.StringParameter.value_for_string_parameter(
-            self, WORKER_SERVICE_NAME_PARAMETER
-        )
-
-        self.pick_owner = self._function(
-            "PickOwnerFunction",
-            PICK_OWNER_FUNCTION_NAME,
-            "pick_owner.lambda_handler",
-            code,
-            description="CP-05: rank worker tasks for a new tenant (stand-in for CP-07)",
-            environment={
-                "PLACEMENT_TABLE_NAME": placement_table.table_name,
-                "WORKER_CLUSTER_NAME": cluster_name,
-                "WORKER_SERVICE_NAME": service_name,
-                "WORKER_PORT": str(WORKER_PORT),
-            },
-        )
-        placement_table.grant_read_data(self.pick_owner)
-        # ListTasks has no resource ARN; scope it to the worker cluster with a condition.
-        cluster_arn = stack.format_arn(
-            service="ecs", resource="cluster", resource_name=cluster_name
-        )
-        self.pick_owner.add_to_role_policy(
-            iam.PolicyStatement(
-                actions=["ecs:ListTasks"],
-                resources=["*"],
-                conditions={"ArnEquals": {"ecs:cluster": cluster_arn}},
-            )
-        )
-        self.pick_owner.add_to_role_policy(
-            iam.PolicyStatement(
-                actions=["ecs:DescribeTasks"],
-                resources=[
-                    stack.format_arn(
-                        service="ecs",
-                        resource="task",
-                        resource_name=f"{cluster_name}/*",
-                        arn_format=ArnFormat.SLASH_RESOURCE_NAME,
-                    )
-                ],
-            )
-        )
 
         # create_db talks to the workers on :8080, so it runs in their VPC (private subnet,
         # no internet). The worker security group already admits the whole VPC CIDR. It also
@@ -320,7 +275,7 @@ class ProvisionSteps(Construct):
         pick_owner = tasks.LambdaInvoke(
             self,
             "PickOwner",
-            lambda_function=self.pick_owner,
+            lambda_function=assign_function,
             payload=sfn.TaskInput.from_object({"tenant_id": sfn.JsonPath.string_at("$.tenant_id")}),
             result_selector={"candidates": sfn.JsonPath.list_at("$.Payload.candidates")},
             result_path="$.placement",

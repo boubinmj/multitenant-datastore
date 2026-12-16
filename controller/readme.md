@@ -13,6 +13,13 @@ CDK app in `controller/infra` (stack `ControlPlaneStack`, us-east-2).
   owner, ACTIVE, rollback on failure. Steps and deploy order in
   [docs/interfaces/provision-workflow.md](../docs/interfaces/provision-workflow.md).
   Code in `infra/control_plane/provision_workflow.py` and `infra/lambdas/provision/`.
+- CP-07 placement controller: assign (`mtdb-dev-placement-assign`, the provision workflow's
+  PickOwner) and rebalance (`mtdb-dev-placement-rebalance`, drain on the old owner, adopt on the
+  new one, epoch + 1). Contract and the worker endpoints it needs in
+  [docs/interfaces/placement-controller.md](../docs/interfaces/placement-controller.md).
+  Code in `infra/control_plane/placement_controller.py` and `infra/lambdas/placement/`. The
+  10-minute schedule is off until the workers can drain; turn it on with
+  `-c placementRebalanceEnabled=true`.
 
 ```sh
 make controller-test     # synth assertions, no AWS needed
