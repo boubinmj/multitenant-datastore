@@ -11,6 +11,7 @@ class FakeWorld:
     def __init__(self, *, provision_fails=None, delete_error=None, suspend_ignored=False,
                  existing=None):
         self.status = existing
+        self.quota = {"requests_per_day": 100000}
         self.calls = []
         self.rows = []
         self.provision_fails = provision_fails
@@ -27,12 +28,18 @@ class FakeAdmin:
     def call(self, method, path="", body=None):
         w = self.w
         w.calls.append((method, path))
-        tenant = {"tenant_id": "e2e-t", "status": w.status, "owner_task": "w-1/abc"}
+        tenant = {"tenant_id": "e2e-t", "status": w.status, "owner_task": "w-1/abc",
+                  "quota": w.quota}
         if method == "POST" and path == "":
+            quota = {"requests_per_day": 100000, **(body.get("quota") or {})}
             if w.status is not None:
+                # CP-04: a replay (still PROVISIONING, same quota) gets 202 with the existing row.
+                if w.status == "PROVISIONING" and quota == w.quota:
+                    return 202, {"tenant": tenant}
                 return 409, {"error": {"code": "TENANT_EXISTS"}}
+            w.quota = quota
             w.status = "PROVISIONING" if w.provision_fails else "ACTIVE"
-            return 202, {"tenant": {**tenant, "status": "PROVISIONING"}}
+            return 202, {"tenant": {**tenant, "status": "PROVISIONING", "quota": quota}}
         if method == "GET":
             if w.status is None:
                 return 404, {"error": {"code": "TENANT_NOT_FOUND"}}
@@ -261,3 +268,57 @@ def test_failed_provision_of_own_tenant_is_still_torn_down():
     path.run()
     assert path.created
     assert ("DELETE", "/e2e-t") in world.calls
+
+
+def _race(world, path, other_quota):
+    """Another run creates the tenant between this run's GET (404) and its POST."""
+    real_call = path.admin.call
+
+    def racing(method, path_="", body=None):
+        if method == "POST" and path_ == "" and world.status is None:
+            world.status, world.quota = "PROVISIONING", other_quota
+        return real_call(method, path_, body)
+
+    path.admin.call = racing
+
+
+def test_other_runs_create_in_progress_is_never_torn_down():
+    # Both runs saw 404. The other run's create is still PROVISIONING: with the same quota the API
+    # would answer this run 202 (a replay), but each run asks for its own quota, so it gets 409.
+    world = FakeWorld()
+    path = _path(world)
+    _race(world, path, {"requests_per_day": 100000 + 424242})
+    results = path.run()
+    assert not path.created
+    assert _outcomes(results)["1."] == "FAIL"
+    assert ("DELETE", "/e2e-t") not in world.calls
+    assert _outcomes(results)["7."] == "SKIP"
+
+
+def test_replayed_202_for_another_runs_create_is_not_ownership():
+    # Even if the API answers 202 to a replay of someone else's create (same quota, e.g. a run
+    # that didn't use a token), the quota in the answer isn't this run's: no teardown.
+    world = FakeWorld()
+    path = _path(world)
+    _race(world, path, {"requests_per_day": 100000})
+    real = path.admin.call
+
+    def replay(method, path_="", body=None):
+        if method == "POST" and path_ == "":
+            body = {"tenant_id": "e2e-t"}  # the other run's body: default quota
+        return real(method, path_, body)
+
+    path.admin.call = replay
+    results = path.run()
+    assert not path.created
+    assert "not this run's" in results[0].detail
+    assert ("DELETE", "/e2e-t") not in world.calls
+
+
+def test_own_create_carries_the_run_token():
+    world = FakeWorld()
+    path = _path(world)
+    path.run(keep=True)
+    assert path.created
+    assert world.quota == {"requests_per_day": path.requests_per_day}
+    assert 100001 <= path.requests_per_day <= 1099999

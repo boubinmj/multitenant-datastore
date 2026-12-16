@@ -18,6 +18,11 @@ does not make the run fail.
 | Failover on task stop | **Blocked** | Worker `adopt` (CL-06) |
 | Delete a placed tenant | **Blocked at `ReleaseOnWorkers`** | Worker `DELETE /tenants/{id}`; the tenant stays `DELETING` until then |
 | Delete a tenant that was never placed | Works | Nothing |
+| Lease takeover + recovery, **by hand** (kill the owner, re-assign with the `create_db` Lambda) | Works | Worker `POST /tenants/{id}` (exists): acquires the expired lease at epoch + 1 and restores from S3 |
+| Lease takeover + recovery, **automatic** (failover workflow) | **Blocked** | Worker `adopt`; then `-c placementFailoverEnabled=true` |
+
+Recipes for each scenario, by hand, are in [section 8](#8-scenario-recipes-by-hand); where to
+look when something is stuck is in [section 9](#9-debugging-guide).
 
 ## 1. Before you start
 
@@ -88,10 +93,13 @@ export MTDS_ADMIN_USERNAME=you@example.com MTDS_ADMIN_PASSWORD='...'
 make controller-e2e ARGS="--rebalance-dry-run"
 ```
 
-Each run creates a new tenant `e2e-<UTC timestamp>` (tenant ids are never reused) and a tenant
-user `e2e+<tenant>@example.com`, which it deletes at the end. `--keep` leaves both in place and
+Each run creates a new tenant `e2e-<UTC timestamp>-<4 hex>` (tenant ids are never reused) and a
+tenant user `e2e+<tenant>@example.com`, which it deletes at the end. `--keep` leaves both in place and
 skips the delete. `--tenant` picks the id; it must be new: if the tenant already exists the run
-stops at step 1 and never deletes it (only a tenant the run created itself is torn down).
+stops at step 1 and never deletes it (only a tenant the run created itself is torn down). To
+prove a `202` is its own create and not a replay of another run's (the API answers `202` to a
+repeated create while the tenant is `PROVISIONING`), each run asks for its own
+`quota.requests_per_day` (100000 plus a random token); another run's create then gets `409`.
 
 ## 5. What each step does and what to expect
 
@@ -156,3 +164,221 @@ endpoint ships.
 A draft of `drain` and `adopt` exists outside the repo (`cl-06-10/drain-adopt.diff`), written
 before CL-07 replication merged; it has no `check_only`, no epoch check in the acquire and no
 `DELETE`, so it needs those before either switch is turned on.
+
+## 8. Scenario recipes, by hand
+
+Set these once per shell. All commands are AWS CLI v2 in `us-east-2`.
+
+```sh
+export AWS_REGION=us-east-2
+ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+SM=arn:aws:states:$AWS_REGION:$ACCOUNT:stateMachine
+CLUSTER=$(aws ssm get-parameter --name /mtdb/dev/worker-cluster/cluster-name --query Parameter.Value --output text)
+SERVICE=$(aws ssm get-parameter --name /mtdb/dev/worker-cluster/service-name --query Parameter.Value --output text)
+API=$(aws cloudformation describe-stacks --stack-name EdgeStack \
+  --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+T=acme-e2e1                       # a NEW tenant id each time: ids are never reused
+TOKEN=...                         # admin access token (console, or the SDK's Client.from_password)
+
+# Helpers
+placement() { aws dynamodb get-item --table-name mtdb-dev-placement --consistent-read \
+  --key "{\"tenant_id\": {\"S\": \"$T\"}}" --output json; }
+tenant()    { aws dynamodb get-item --table-name mtdb-dev-tenants --consistent-read \
+  --key "{\"tenant_id\": {\"S\": \"$T\"}}" --output json; }
+admin()     { curl -s -X "$1" "${API}v1/admin/tenants$2" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' ${3:+-d "$3"}; echo; }
+tasks()     { aws ecs list-tasks --cluster $CLUSTER --service-name $SERVICE --query taskArns --output text; }
+runs()      { aws stepfunctions list-executions --state-machine-arn $SM:$1 --max-items 5 \
+  --query 'executions[].[name,status,startDate]' --output table; }
+```
+
+The placement row's fields: `owner_task` (task id), `owner_addr` (`ip:port`), `lease_until`
+(Unix ms), `epoch` (goes up by 1 on every acquire, never down). A lease is **live** while
+`lease_until` is in the future. Workers renew every 10 s for 30 s, so a healthy row's
+`lease_until` moves forward every 10 s and stays 20–30 s ahead of now (`date +%s000`).
+
+### 8.1 Create
+
+```sh
+admin POST "" "{\"tenant_id\": \"$T\"}"     # 202, "status": "PROVISIONING"
+runs mtdb-dev-provision-tenant              # provision-$T-...  RUNNING, then SUCCEEDED
+admin GET /$T                               # "status": "ACTIVE", "owner_task" set
+placement                                   # owner_task, owner_addr, lease_until, epoch = 1
+```
+
+Then make a tenant user (section 3, with `custom:tenant_id=$T` and group `tenant_user`) and run
+SQL as in section 5 ("By hand"). Expected: `create table`, `insert`, then `query` returns `[[1]]`.
+
+### 8.2 Suspend and resume
+
+```sh
+admin POST /$T/suspend                      # 200, SUSPENDED
+sleep 20; PYTHONPATH=sdk python -m mtds query "select x from t"   # 403 FORBIDDEN
+placement                                   # unchanged: the lease is kept while suspended
+admin POST /$T/resume                       # 200, ACTIVE
+sleep 20; PYTHONPATH=sdk python -m mtds query "select x from t"   # [[1]] again
+admin POST /$T/resume                       # 409 INVALID_STATE (already ACTIVE)
+```
+
+### 8.3 Delete
+
+```sh
+admin DELETE /$T                            # 202, DELETING
+runs mtdb-dev-delete-tenant                 # today: FAILED
+aws stepfunctions describe-execution --query '[status,error]' \
+  --execution-arn $(aws stepfunctions list-executions --state-machine-arn $SM:mtdb-dev-delete-tenant \
+     --max-items 1 --query 'executions[0].executionArn' --output text)
+# today: ["FAILED", "WorkerDeleteUnsupported"]: the owner answered 405 to DELETE /tenants/{id}
+tenant                                      # status DELETING, kms_key_arn still set
+```
+
+Expected today: the run stops at `ReleaseOnWorkers`, the tenant stays `DELETING`, queries get
+403, and the S3 prefix and key are untouched. Once the worker endpoint ships: `admin DELETE /$T`
+once more, the run (`-r1`) ends `SUCCEEDED`, the tenant is `DELETED`, `tenants/$T/` is empty in
+the bucket, and the key is `PendingDeletion`. To see a delete **finish today**, delete a tenant
+that has no live owner: e.g. kill its owner as in 8.4 and wait 30 s for the lease to lapse
+first. The workers are then only asked as non-owners, and a `405` from them is just logged.
+
+### 8.4 Lease takeover and recovery (owner task dies)
+
+This works today, by hand: the automatic version is the failover workflow, which needs `adopt`.
+The worker's `POST /tenants/{id}` already does a takeover: it acquires only an **expired or
+released** lease, at epoch + 1, then restores the newest earlier generation from S3.
+
+The worker service runs **one** task (`desired_count=1`), so killing it takes every tenant down
+for a minute or two. Tell the team first (shared dev account), and don't do it during a demo.
+
+```sh
+# 0. Write something, and wait a few seconds so Litestream uploads it (lag is about 1 s).
+PYTHONPATH=sdk python -m mtds exec "insert into t values (2)"
+placement                                    # note owner_task, owner_addr, epoch (say e)
+
+# 1. Kill the owner. ECS starts a replacement task with a new id and address.
+OWNER=$(placement | python -c 'import json,sys; print(json.load(sys.stdin)["Item"]["owner_task"]["S"])')
+aws ecs stop-task --cluster $CLUSTER --task "${OWNER%%/*}" --reason "e2e lease takeover test"
+#   (owner_task is "<task id>/<suffix>" or the task id; use the id from `tasks` if this fails)
+
+# 2. Watch the lease lapse: lease_until stops moving and falls behind now within 30 s.
+watch -n 5 "aws dynamodb get-item --table-name mtdb-dev-placement --consistent-read \
+  --key '{\"tenant_id\": {\"S\": \"$T\"}}' --query 'Item.[owner_task.S,lease_until.N,epoch.N]' --output text; date +%s000"
+PYTHONPATH=sdk python -m mtds query "select x from t"   # 503 TENANT_UNAVAILABLE meanwhile
+
+# 3. Once the replacement is RUNNING (`tasks`), ask the placement controller for candidates.
+aws lambda invoke --function-name mtdb-dev-placement-assign --cli-binary-format raw-in-base64-out \
+  --payload "{\"tenant_id\": \"$T\"}" /dev/stdout
+#   {"candidates": ["10.0.x.y:8080"], "current_owner": null, ...}   (null: the lease has lapsed)
+
+# 4. Take over: the provision step's Lambda sends POST /tenants/$T to the candidate.
+aws lambda invoke --function-name mtdb-dev-provision-create-db --cli-binary-format raw-in-base64-out \
+  --payload "{\"tenant_id\": \"$T\", \"candidates\": [\"10.0.x.y:8080\"]}" /dev/stdout
+#   {"owner_addr": "10.0.x.y:8080", "owner_task": "...", "epoch": e+1, "created": true}
+
+# 5. Check.
+placement                                    # new owner_task/owner_addr, epoch e+1, lease moving
+PYTHONPATH=sdk python -m mtds query "select x from t order by x"   # [[1], [2]]: restored from S3
+```
+
+What each answer means:
+
+| Step 4 result | Meaning |
+|---|---|
+| `"epoch": e+1`, data back | Takeover and recovery worked: the new owner restored `gen-e` from S3 |
+| `NoOwnerAccepted` (every task said `WRONG_OWNER`) | The old lease is still live: the old task is still stopping, or you ran it within 30 s. Wait and retry |
+| `WorkerUnavailable` | The new task isn't serving yet (health checks). Wait for `tasks` to show it RUNNING |
+| `503 RESTORE_FAILED` in the worker log | A backup exists but couldn't be restored; the worker released the lease and serves nothing (never an empty file) |
+| Data missing the last writes | Writes after the last Litestream upload are lost (RPO about 1 s). Check `ReplicationLagSeconds` on the dashboard before killing |
+
+**Fencing check, with two tasks.** `aws ecs update-service --cluster $CLUSTER --service $SERVICE
+--desired-count 2`, wait until `tasks` lists two, then run step 4 with the **non-owner's**
+address while the owner is alive: the answer is `NoOwnerAccepted` (the task said `409
+WRONG_OWNER`), and the row is unchanged. That is the lease refusing a second owner. Then kill
+the owner and run steps 2–5 with the survivor. Set the count back to 1 afterwards.
+
+### 8.5 Failover workflow, without `adopt`
+
+The plan step is read-only and can be called any time, rule on or off. Run it after step 1 of
+8.4 to see what the failover workflow **would** do:
+
+```sh
+aws lambda invoke --function-name mtdb-dev-placement-plan-failover --cli-binary-format raw-in-base64-out \
+  --payload '{"trigger": {"task_arn": "manual"}}' /dev/stdout
+```
+
+| Output | Meaning |
+|---|---|
+| `"wait_seconds": n` and the tenant in `held_by_stopped` | The dead task's lease is still live; the workflow would wait `n` s |
+| the tenant in `adoptions` with `from_epoch` and `to_addr` | Orphaned: this is the adopt the workflow would send |
+| `NoWorkerAvailable` | No running task yet (the replacement is still starting) |
+
+Don't start the failover **state machine** (or turn on its rule) before the workers have
+`adopt`: its adopts get `404` and every tenant ends `unplaced`. Nothing breaks, but nothing is
+recovered either. Same for the rebalance: only `{"dry_run": true}`.
+
+## 9. Debugging guide
+
+### Where each flow leaves a trace
+
+| Flow | State machine | Lambdas (logs in `/aws/lambda/<name>`) | Rows |
+|---|---|---|---|
+| Admin API (create, suspend, resume, delete) | starts the two below | `mtdb-dev-tenant-api` | `mtdb-dev-tenants` |
+| Provision | `mtdb-dev-provision-tenant` | `mtdb-dev-placement-assign`, `mtdb-dev-provision-create-db` | tenants: `status`, `kms_key_arn`; placement: new lease |
+| Delete | `mtdb-dev-delete-tenant` | `mtdb-dev-placement-assign`, `mtdb-dev-delete-release-tenant`, `mtdb-dev-delete-backups` | tenants: `status`; S3 `tenants/<id>/` |
+| Rebalance | `mtdb-dev-placement-rebalance` | `mtdb-dev-placement-plan-rebalance`, `mtdb-dev-placement-move-tenant` | placement: epoch + 1 per move |
+| Failover | `mtdb-dev-placement-failover` | `mtdb-dev-placement-plan-failover`, `mtdb-dev-placement-failover-adopt` | placement: epoch + 1 per adoption |
+| Data requests | none | `EdgeStack` authorizer (output `AuthorizerFunctionName`) | reads tenants `status` |
+| Router and workers | none | ECS log groups of `WorkerClusterStack` (below) | placement: leases, renewed every 10 s |
+
+```sh
+# Lambda logs, last 15 minutes, following
+aws logs tail /aws/lambda/mtdb-dev-provision-create-db --since 15m --follow
+# Worker and router logs (stream prefixes "worker", "router", "xray")
+aws logs describe-log-groups --query "logGroups[?contains(logGroupName,'WorkerCluster')].logGroupName"
+aws logs tail <worker log group> --since 15m --filter-pattern "$T"
+# Why a run failed: the last events of its history
+aws stepfunctions get-execution-history --reverse-order --max-items 8 --execution-arn <arn> \
+  --query 'events[].[type,stateEnteredEventDetails.name,executionFailedEventDetails.error,executionFailedEventDetails.cause]' --output table
+# Switches
+for sm in mtdb-dev-placement-rebalance mtdb-dev-placement-failover; do
+  for r in $(aws events list-rule-names-by-target --target-arn $SM:$sm --query RuleNames --output text); do
+    aws events describe-rule --name $r --query '[Name,State]' --output text; done; done
+```
+
+Every edge error has a `request_id`: search the authorizer's log and the API Gateway access log
+(`EdgeStack` output `AccessLogGroup`) for it.
+
+### Reading a stuck or failed state
+
+| What you see | What it means | What to do |
+|---|---|---|
+| Tenant `PROVISIONING`, run `RUNNING` in `PickOwner` | Retrying `NoWorkerAvailable` (no running task) | Check `tasks`; it gives up after 4 retries |
+| Tenant `PROVISIONING`, run `FAILED` | Error in the run (`WorkerUnavailable`, `NoOwnerAccepted`, `NoLiveLease`); rolled back, key scheduled for deletion | Fix the cause, then the same `POST` again (starts `-r1`); 5 attempts, then `500 WORKFLOW_FAILED` |
+| Tenant `ACTIVE`, queries `503 TENANT_UNAVAILABLE` | No live lease: the owner died (failover is off) or a move is under way | `placement`: `lease_until` in the past means orphaned; recover as in 8.4 |
+| Tenant `ACTIVE`, `owner_task` null in `GET` | No placement row or no owner | `placement`; recover as in 8.4 |
+| Tenant `DELETING`, run `FAILED` with `WorkerDeleteUnsupported` | Expected until the worker `DELETE` ships | Leave it; one more `DELETE` after the worker change |
+| Tenant `DELETING`, run `FAILED` with `TenantNotDeleting` | A worker read another status: the row and the worker disagree | Look at the `tenant` row and the worker log |
+| Rebalance output `orphaned` / `epoch_changed` / `adopt_pending` with `reconcile_more: false` | Possibly no owner, logged at ERROR | `placement`; recover as in 8.4 |
+| `lease_until` not moving on a RUNNING task | The worker's heartbeat stopped (renew failed, DynamoDB unreachable) | Worker log: `renewing lease ... failed`, `lost lease` |
+| Epoch went up by more than 1 per move | Rollbacks: target acquired, failed, source took it back (`e+2`) | Move Lambda log, `detail` of the result |
+| `403` for an `ACTIVE` tenant | Authorizer cache (up to ~15 s), or no usage plan | Wait 20 s; `make edge-tenant-usage TENANT=$T` |
+
+### SQS and DLQs
+
+None of these flows uses a queue yet. The CP-10 queues (`mtdb-dev-migrations-q`,
+`mtdb-dev-maintenance-q` and their `-dlq`, PR #83) are deployed with the control plane, but
+nothing produces or consumes them yet, so they stay empty during these tests. A message in a DLQ
+sets off `mtdb-dev-*-dlq-depth`; the runbook for that is in
+[work-queues.md](interfaces/work-queues.md). Step Functions and the Lambdas above have no DLQ:
+a failure shows up as a `FAILED` execution, not as a queued message.
+
+## 10. What needs the worker endpoints, and what to test now
+
+| Scenario | Today | After Matt's change |
+|---|---|---|
+| Create, SQL, suspend, resume | Works (8.1, 8.2) | |
+| Delete of a placed tenant | Stops at `ReleaseOnWorkers`, tenant stays `DELETING` (8.3) | `DELETE /tenants/{id}`: finishes; then `-c requireWorkerDelete=true` |
+| Delete of a tenant without a live owner | Works (8.3) | |
+| Lease expiry after a task dies | Observable (8.4 step 2) | |
+| Lease takeover + restore from S3 | By hand with `create_db` (8.4) | `adopt`: the failover workflow does it on its own |
+| Fencing (a second task can't take a live lease) | Two tasks, 8.4 | |
+| Failover plan | `plan-failover` Lambda directly (8.5) | `adopt`: start the workflow, then `-c placementFailoverEnabled=true` and kill a task |
+| Rebalance | `{"dry_run": true}` only | `drain` + `adopt` (`check_only`): real moves, then `-c placementRebalanceEnabled=true` |

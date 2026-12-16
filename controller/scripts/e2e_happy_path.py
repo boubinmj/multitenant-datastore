@@ -237,6 +237,17 @@ class HappyPath:
     # True only once this run's own create was accepted. Teardown (delete) never runs otherwise,
     # so a --tenant that names someone else's tenant is never deleted.
     created: bool = False
+    # Proof of ownership. The API answers 202 also to a replayed create (tenant still
+    # PROVISIONING, same quota), so a bare 202 doesn't prove this run created the tenant. Each
+    # run asks for its own requests_per_day: the API treats a create with a different quota as a
+    # new request and answers 409 TENANT_EXISTS, so a 202 whose quota carries this run's value
+    # can only be this run's own row.
+    run_token: int = field(default_factory=lambda: 1 + secrets.randbelow(999_999))
+
+    @property
+    def requests_per_day(self) -> int:
+        # Default 100000 (CP-04), plus this run's token: the same order of magnitude.
+        return 100_000 + self.run_token
 
     # ---- helpers --------------------------------------------------------------------------
 
@@ -288,9 +299,16 @@ class HappyPath:
                 f"tenant {self.tenant} already exists or can't be checked (GET answered {status}); "
                 "pick a new --tenant"
             )
-        status, body = self.admin.call("POST", "", {"tenant_id": self.tenant})
+        quota = {"requests_per_day": self.requests_per_day}
+        status, body = self.admin.call("POST", "", {"tenant_id": self.tenant, "quota": quota})
         if status != 202:
             raise StepFailed(f"POST /v1/admin/tenants answered {status}: {body}")
+        got = ((body.get("tenant") or {}).get("quota") or {}).get("requests_per_day")
+        if got != self.requests_per_day:
+            raise StepFailed(
+                f"202 for a create that is not this run's (quota.requests_per_day {got}, "
+                f"expected {self.requests_per_day}): another run is creating {self.tenant}"
+            )
         self.created = True
 
         def active():
@@ -497,7 +515,10 @@ def summary(results: list[Result], out=print) -> int:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    p.add_argument("--tenant", default=time.strftime("e2e-%Y%m%d-%H%M%S", time.gmtime()))
+    p.add_argument(
+        "--tenant",
+        default=time.strftime("e2e-%Y%m%d-%H%M%S-", time.gmtime()) + secrets.token_hex(2),
+    )
     p.add_argument("--keep", action="store_true")
     p.add_argument("--rebalance-dry-run", action="store_true")
     p.add_argument("--timeout", type=float, default=300.0)
