@@ -1,0 +1,197 @@
+"""The end-to-end script's decisions, against fakes of the admin API, the data API and AWS."""
+
+import e2e_happy_path as e2e
+import pytest
+from mtds.errors import ForbiddenError
+
+
+class FakeWorld:
+    """Tenant status, an edge that refuses non-ACTIVE tenants, and the workflow runs."""
+
+    def __init__(self, *, provision_fails=None, delete_error=None, suspend_ignored=False):
+        self.status = None
+        self.rows = []
+        self.provision_fails = provision_fails
+        self.delete_error = delete_error
+        self.suspend_ignored = suspend_ignored
+        self.users = set()
+        self.deleted_users = []
+
+
+class FakeAdmin:
+    def __init__(self, world):
+        self.w = world
+
+    def call(self, method, path="", body=None):
+        w = self.w
+        tenant = {"tenant_id": "e2e-t", "status": w.status, "owner_task": "w-1/abc"}
+        if method == "POST" and path == "":
+            w.status = "PROVISIONING" if w.provision_fails else "ACTIVE"
+            return 202, {"tenant": {**tenant, "status": "PROVISIONING"}}
+        if method == "GET":
+            return 200, {"tenant": {**tenant, "status": w.status}}
+        if path.endswith("/suspend"):
+            w.status = "SUSPENDED"
+            return 200, {"tenant": {**tenant, "status": "SUSPENDED"}}
+        if path.endswith("/resume"):
+            w.status = "ACTIVE"
+            return 200, {"tenant": {**tenant, "status": "ACTIVE"}}
+        if method == "DELETE":
+            w.status = "DELETING" if w.delete_error else "DELETED"
+            return 202, {"tenant": {**tenant, "status": "DELETING"}}
+        raise AssertionError((method, path))
+
+
+class FakeDb:
+    def __init__(self, world):
+        self.w = world
+
+    def _check(self):
+        if self.w.status != "ACTIVE" and not (
+            self.w.suspend_ignored and self.w.status == "SUSPENDED"
+        ):
+            raise ForbiddenError(403, "FORBIDDEN", "tenant not active")
+
+    def execute(self, sql, params=None):
+        self._check()
+        if sql.startswith("INSERT"):
+            self.w.rows.append(list(params))
+        return {"rowcount": 1}
+
+    def query(self, sql, params=None):
+        self._check()
+        return {"rows": self.w.rows}
+
+
+class FakeAws:
+    def __init__(self, world, missing=()):
+        self.w = world
+        self.missing = list(missing)
+
+    def missing_parameters(self, names):
+        return self.missing
+
+    def parameter(self, name):
+        return name.rsplit("/", 1)[-1]
+
+    def stack_outputs(self, stack):
+        return {"ApiUrl": "https://api/dev/", "UserPoolId": "pool", "SdkClientId": "c"}
+
+    def running_workers(self, cluster, service):
+        return 2
+
+    def state_machine_arn(self, name):
+        return f"arn:sm:{name}"
+
+    def rule_states(self, arn):
+        return ["DISABLED"]
+
+    def executions(self, sm, prefix):
+        if sm == e2e.PROVISION_SM and self.w.provision_fails:
+            return [{"name": prefix + "x", "status": "FAILED",
+                     "error": self.w.provision_fails, "cause": "boom"}]
+        if sm == e2e.DELETE_SM and self.w.delete_error:
+            return [{"name": prefix + "x", "status": "FAILED",
+                     "error": self.w.delete_error, "cause": "405"}]
+        return [{"name": prefix + "x", "status": "RUNNING"}]
+
+    def run_to_end(self, sm, payload, timeout):
+        assert payload == {"dry_run": True}
+        return {"status": "SUCCEEDED", "output": '{"plan": {"moves": [], "load": {"a": 1}}}'}
+
+    def create_tenant_user(self, pool, email, password, tenant):
+        self.w.users.add(email)
+
+    def delete_user(self, pool, email):
+        self.w.deleted_users.append(email)
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def _path(world, **kw):
+    clock = Clock()
+    return e2e.HappyPath(
+        aws=FakeAws(world),
+        admin=FakeAdmin(world),
+        data_client=lambda u, p: FakeDb(world),
+        tenant="e2e-t",
+        pool_id="pool",
+        sleep=clock.sleep,
+        clock=clock,
+        out=lambda *_: None,
+        **kw,
+    )
+
+
+def _outcomes(results):
+    return {r.step.split(" ")[0]: r.outcome for r in results}
+
+
+def test_happy_path_passes_and_cleans_up():
+    world = FakeWorld()
+    results = _path(world).run(rebalance_dry_run=True)
+    assert _outcomes(results) == {k: "PASS" for k in ("1.", "2.", "3.", "4.", "5.", "6.", "7.")}
+    assert world.rows == [[1]]
+    assert world.deleted_users == ["e2e+e2e-t@example.com"]
+    assert e2e.summary(results, out=lambda *_: None) == 0
+
+
+def test_delete_blocked_on_worker_endpoint_is_not_a_failure():
+    world = FakeWorld(delete_error="WorkerDeleteUnsupported")
+    results = _path(world).run()
+    outcomes = _outcomes(results)
+    assert outcomes["7."] == "BLOCKED"
+    assert "DELETE /tenants/{id}" in results[-1].detail
+    assert e2e.summary(results, out=lambda *_: None) == 0
+    assert world.deleted_users  # the Cognito user is still removed
+
+
+def test_other_delete_failure_fails():
+    world = FakeWorld(delete_error="WorkerUnavailable")
+    results = _path(world).run()
+    assert _outcomes(results)["7."] == "FAIL"
+    assert e2e.summary(results, out=lambda *_: None) == 1
+
+
+def test_failed_provision_skips_the_tenant_steps():
+    world = FakeWorld(provision_fails="NoWorkerAvailable")
+    results = _path(world).run(keep=True)
+    outcomes = _outcomes(results)
+    assert outcomes["1."] == "FAIL"
+    assert "NoWorkerAvailable" in results[0].detail
+    assert [r.outcome for r in results[1:5]] == ["SKIP"] * 4
+    assert outcomes["7."] == "SKIP"
+
+
+def test_suspend_that_never_reaches_the_edge_times_out():
+    world = FakeWorld(suspend_ignored=True)
+    results = _path(world).run(keep=True)
+    outcomes = _outcomes(results)
+    assert outcomes["4."] == "FAIL"
+    assert "403" in results[3].detail
+    assert outcomes["5."] == "SKIP"
+
+
+def test_keep_leaves_tenant_and_user():
+    world = FakeWorld()
+    _path(world).run(keep=True)
+    assert world.status == "ACTIVE"
+    assert world.deleted_users == []
+
+
+@pytest.mark.parametrize("missing,expected", [((), "PASS"), (["/mtdb/dev/x"], "FAIL")])
+def test_preflight_checks_ssm_parameters(missing, expected):
+    world = FakeWorld()
+    edge, results = e2e.preflight(FakeAws(world, missing=missing), out=lambda *_: None)
+    assert edge["ApiUrl"] == "https://api/dev/"
+    assert results[0].outcome == expected
+    assert "DISABLED" in results[-1].detail

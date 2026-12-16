@@ -99,6 +99,18 @@ def test_release_lambda_runs_in_worker_vpc_and_only_reaches_worker_port(stack_js
                 if any(a.startswith(("dynamodb:", "s3:", "kms:")) for a in _actions(s))]
 
 
+def test_release_tolerates_workers_without_delete_by_default(stack_json):
+    _, props = _function(stack_json, RELEASE_FUNCTION_NAME)
+    assert props["Environment"]["Variables"]["REQUIRE_WORKER_DELETE"] == "false"
+
+
+def test_require_worker_delete_can_be_turned_on_with_context():
+    app = cdk.App(context={"requireWorkerDelete": "true"})
+    stack = ControlPlaneStack(app, "TestControlPlane", env=cdk.Environment(region=REGION))
+    _, props = _function(Template.from_stack(stack).to_json(), RELEASE_FUNCTION_NAME)
+    assert props["Environment"]["Variables"]["REQUIRE_WORKER_DELETE"] == "true"
+
+
 def test_backups_lambda_is_scoped_to_the_tenants_prefix(stack_json):
     _, props = _function(stack_json, DELETE_BACKUPS_FUNCTION_NAME)
     assert props["Handler"] == "delete_backups.lambda_handler"

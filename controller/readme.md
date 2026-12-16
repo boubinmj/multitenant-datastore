@@ -26,8 +26,14 @@ CDK app in `controller/infra` (stack `ControlPlaneStack`, us-east-2).
   10-minute schedule is off until the workers can drain; turn it on with
   `-c placementRebalanceEnabled=true`.
 
+End-to-end happy path (provision, SQL through the edge, suspend, resume, delete) against the
+deployed stacks: `scripts/e2e_happy_path.py`, steps and expected results in
+[docs/e2e-runbook.md](../docs/e2e-runbook.md). Switches, all off by default:
+`placementRebalanceEnabled`, `placementFailoverEnabled`, `requireWorkerDelete` (CDK context).
+
 ```sh
 make controller-test     # synth assertions, no AWS needed
 make controller-diff     # what a deploy would change
-make controller-deploy
+make controller-deploy   # CDK_ARGS="-c ..." for the switches above
+make controller-e2e      # needs MTDS_ADMIN_USERNAME / MTDS_ADMIN_PASSWORD
 ```

@@ -75,8 +75,10 @@ TENANTS_PREFIX = "tenants/"
 
 # The live owner lacking DELETE /tenants/{id} always fails the run (release_tenant.py). This flag
 # is about the OTHER tasks, which hold no lease: off, one without the endpoint is logged and
-# skipped (its stale file stays). Turn on once every worker has it.
+# skipped (its stale file stays). Turn on once every worker has it, with the CDK context value
+# `requireWorkerDelete=true` (cdk.json or `-c`), like the placement controller's switches.
 REQUIRE_WORKER_DELETE = False
+REQUIRE_WORKER_DELETE_CONTEXT = "requireWorkerDelete"
 WORKER_TIMEOUT_SECONDS = 10
 
 
@@ -108,6 +110,10 @@ class DeleteSteps(Construct):
         stack = Stack.of(self)
 
         # ---- Step Lambdas ----------------------------------------------------------------
+        flag = self.node.try_get_context(REQUIRE_WORKER_DELETE_CONTEXT)
+        require_worker_delete = (
+            REQUIRE_WORKER_DELETE if flag is None else str(flag).lower() == "true"
+        )
         code = _lambda.Code.from_asset(str(LAMBDA_DIR), exclude=["__pycache__", "*.pyc"])
 
         # release_tenant talks to the workers on :8080, so it runs in their VPC. It makes no AWS
@@ -145,7 +151,7 @@ class DeleteSteps(Construct):
             description="CP-06: ask every worker task to drop the tenant (lease, replication, file)",
             environment={
                 "WORKER_TIMEOUT_SECONDS": str(WORKER_TIMEOUT_SECONDS),
-                "REQUIRE_WORKER_DELETE": "true" if REQUIRE_WORKER_DELETE else "false",
+                "REQUIRE_WORKER_DELETE": "true" if require_worker_delete else "false",
             },
             timeout=Duration.minutes(2),
             vpc=vpc,
