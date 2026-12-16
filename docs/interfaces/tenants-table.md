@@ -22,7 +22,7 @@ plane; defined in `controller/infra/control_plane/tenants_table.py` (`ControlPla
 | `status` | S | yes | `PROVISIONING`, `ACTIVE`, `SUSPENDED`, `DELETING`, `DELETED` | CP-04, CP-05, CP-06 |
 | `schema_ver` | N | yes | last migration applied to the tenant DB; `0` = none | CP-04 (0), migrations (CP-11) |
 | `quota` | M | yes | `requests_per_sec` (N, default 10), `burst` (N, 20), `requests_per_day` (N, 100000) | CP-04 |
-| `kms_key_arn` | S | once provisioned | ARN of the tenant's KMS key, tagged `mtdb:tenant_id` (the worker's IAM grant relies on that tag); encrypts its S3 backups | CP-05 provision workflow |
+| `kms_key_arn` | S | once provisioned | ARN of the tenant's KMS key, tagged `mtdb:tenant_id` (the worker's IAM grant relies on that tag); encrypts its S3 backups | CP-05 provision workflow; kept after a delete (CP-06 schedules the key's deletion) |
 | `created_at` | S | yes | ISO-8601 UTC, e.g. `2026-12-01T18:02:00Z` | CP-04 on create |
 | `updated_at` | S | yes | ISO-8601 UTC, changed on every write | every writer |
 

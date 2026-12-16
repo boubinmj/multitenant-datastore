@@ -96,6 +96,9 @@ but pages follow DynamoDB scan order, so the full list is not globally sorted. A
 back with fewer than `limit` tenants (or none) while `next_cursor` is still set; keep going
 until it is `null`.
 
+Workflows: [provision-workflow.md](provision-workflow.md) (CP-05) and
+[delete-workflow.md](delete-workflow.md) (CP-06). Suspend and resume start no workflow.
+
 Workflow input (what CP-05 / CP-06 receive):
 `{"tenant_id", "quota", "created_at"}` for provision, `{"tenant_id", "requested_at"}` for delete.
 

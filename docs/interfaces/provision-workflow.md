@@ -53,8 +53,8 @@ drop them. While the lease is live, a retry goes back to the same task (live own
 accepts its `409 TENANT_EXISTS`. Once the lease has lapsed, the file is stale: `create_db` skips
 that task and places the tenant on another one, or fails with `NoLiveLease` if there is none.
 Two worker changes would close this: re-acquire the lease in `POST /tenants/{id}` when the file
-exists but nobody owns the tenant, and a `DELETE /tenants/{id}` (release lease, remove file),
-which CP-06 needs too.
+exists but nobody owns the tenant, and a `DELETE /tenants/{id}` (release lease, remove file).
+CP-06 defines that endpoint and already calls it on delete ([delete-workflow.md](delete-workflow.md)).
 
 ## Cross-stack inputs (SSM)
 

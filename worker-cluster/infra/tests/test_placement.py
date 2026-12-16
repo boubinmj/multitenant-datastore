@@ -72,9 +72,13 @@ def test_container_gets_the_control_plane_table_names(template):
     )
 
 
-@pytest.mark.parametrize("name", ["vpc-id", "private-subnet-id", "cluster-name", "service-name"])
+@pytest.mark.parametrize(
+    "name",
+    ["vpc-id", "private-subnet-id", "cluster-name", "service-name", "tenant-bucket-name"],
+)
 def test_publishes_ssm_parameters_for_the_control_plane(template, name):
-    # Must match WORKER_*_PARAMETER in controller/infra/control_plane/provision_workflow.py.
+    # Must match WORKER_*_PARAMETER in controller/infra/control_plane/provision_workflow.py
+    # and TENANT_BUCKET_NAME_PARAMETER in delete_workflow.py.
     template.has_resource_properties(
         "AWS::SSM::Parameter", {"Name": f"{SSM_PREFIX}/{name}", "Type": "String"}
     )
