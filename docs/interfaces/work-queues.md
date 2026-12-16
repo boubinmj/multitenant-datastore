@@ -111,6 +111,11 @@ JSON bodies. Every message is about exactly one tenant. Unknown fields are ignor
    SQL), call `SendTaskFailure` and delete the message, so CP-11 sees the failure at once
    instead of waiting for the DLQ. CP-11 must still set a `TimeoutSeconds` on the wait, since
    a message that lands in the DLQ never answers its token.
+6. **Check the token before applying.** When a migration message has a `task_token`, call
+   `SendTaskHeartbeat` with it before running `up.sql`. If Step Functions answers
+   `TaskTimedOut` or `InvalidToken`, the workflow that sent it has stopped waiting: delete the
+   message without applying anything. This also covers a message somebody redrove from the
+   DLQ by mistake.
 
 ## Grants
 
@@ -121,22 +126,79 @@ This construct makes no grants. Each user adds its own:
   EventBridge queue policy)
 - CL-11 / CL-12 (worker cluster stack): `sqs:ReceiveMessage`, `sqs:DeleteMessage`,
   `sqs:ChangeMessageVisibility`, `sqs:GetQueueAttributes` on the queue ARN, plus
-  `states:SendTaskSuccess` / `states:SendTaskFailure` for CL-11
+  `states:SendTaskSuccess`, `states:SendTaskFailure` and `states:SendTaskHeartbeat` for
+  CL-11
 
 ## When the alarm goes off
 
-```sh
-# What is in the DLQ (does not delete; messages come back after 30 s)
-aws sqs receive-message --region us-east-2 --max-number-of-messages 10 \
-  --visibility-timeout 30 --attribute-names All \
-  --queue-url "$(aws ssm get-parameter --region us-east-2 \
-    --name /mtdb/dev/control-plane/migrations-queue-url --query Parameter.Value --output text \
-    | sed 's/migrations-q$/migrations-dlq/')"
+The two DLQs are handled differently. A maintenance job carries nothing but the tenant and the
+job, so it can be replayed as is. A migration job may carry a Step Functions `task_token`, and
+replaying it is wrong once that token is dead (below).
 
-# After fixing the cause: move everything back to the source queue
+### maintenance-dlq: bulk redrive
+
+Fix the cause first (see the worker logs for the tenant), then move everything back:
+
+```sh
 aws sqs start-message-move-task --region us-east-2 \
-  --source-arn arn:aws:sqs:us-east-2:<account>:mtdb-dev-migrations-dlq
+  --source-arn arn:aws:sqs:us-east-2:<account>:mtdb-dev-maintenance-dlq
 ```
 
-`start-message-move-task` with no `--destination-arn` sends each message back to the queue it
-came from. Swap `migrations` for `maintenance` for the other queue.
+With no `--destination-arn`, each message goes back to the queue it came from. The jobs are
+safe to repeat, so a duplicate does no harm.
+
+### migrations-dlq: never bulk redrive
+
+**Do not run `start-message-move-task` on `mtdb-dev-migrations-dlq`.** A redrive keeps the
+message body as it was, including its `task_token`. By the time a message reaches the DLQ,
+CP-11's wait on that token has usually timed out and the canary workflow has halted the wave.
+A worker that receives the replayed message would still apply `up.sql` and bump
+`schema_ver`, on a tenant the halted rollout no longer expects to change, and its callback
+fails, so no workflow learns about it. Retry through CP-11 instead, which sends a new message
+with a fresh token.
+
+**1. Inspect.** Read the messages without deleting them (each comes back after 60 s):
+
+```sh
+DLQ_URL=$(aws sqs get-queue-url --region us-east-2 \
+  --queue-name mtdb-dev-migrations-dlq --query QueueUrl --output text)
+
+aws sqs receive-message --region us-east-2 --queue-url "$DLQ_URL" \
+  --max-number-of-messages 10 --visibility-timeout 60 \
+  --attribute-names ApproximateReceiveCount SentTimestamp \
+  --query 'Messages[].{receipt: ReceiptHandle, sent: Attributes.SentTimestamp, body: Body}'
+```
+
+For each message note `tenant_id`, `version` and whether it has a `task_token`. Then check
+where the tenant is now:
+
+```sh
+aws dynamodb get-item --region us-east-2 --table-name mtdb-dev-tenants \
+  --key '{"tenant_id": {"S": "<tenant_id>"}}' \
+  --projection-expression 'schema_ver, #s' --expression-attribute-names '{"#s": "status"}'
+```
+
+**2. Decide, one message at a time.**
+
+| What you find | Do |
+|---|---|
+| `schema_ver` is already `version` | The job did run (a worker crashed after commit, before delete). Delete the message. If it had a token, the CP-11 run counted the tenant as failed: re-run that tenant through CP-11 so it is recorded as migrated |
+| `schema_ver` is `version - 1`, message has a `task_token` | Find the cause in the worker logs and fix it. Then start CP-11 again for that version and tenant (or its wave); it uploads nothing new and sends a fresh message with a live token. Delete the old message |
+| `schema_ver` is `version - 1`, no `task_token` | Sent outside CP-11 (by hand, for a test). Fix the cause, then send a new message with the same body to `mtdb-dev-migrations-q`, and delete the old one |
+| Tenant is `DELETING` / `DELETED`, or `schema_ver` is past `version` | Nothing to do. Delete the message |
+
+Do not send a message that still has a token back to the queue by hand, for the same reason
+as above.
+
+**3. Delete the handled message:**
+
+```sh
+aws sqs delete-message --region us-east-2 --queue-url "$DLQ_URL" \
+  --receipt-handle '<receipt from step 1>'
+```
+
+(A receipt handle only works while the message is hidden: if 60 s have passed, receive it
+again.) The alarm clears once the DLQ is empty.
+
+CP-11 is not built yet. Its issue must provide a way to retry one tenant (or one wave) at a
+given `version`, so that this runbook has something to call.

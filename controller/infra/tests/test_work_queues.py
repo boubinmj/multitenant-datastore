@@ -165,3 +165,13 @@ def test_message_contract_is_documented() -> None:
             assert name in doc, name
     for field in (*MIGRATION_FIELDS, *MAINTENANCE_FIELDS, *MAINTENANCE_JOBS):
         assert f"`{field}`" in doc, field
+
+
+def test_runbook_never_bulk_redrives_migrations() -> None:
+    # Migration messages carry a Step Functions task token that has usually expired by the time
+    # they reach the DLQ; the runbook retries them through CP-11 instead.
+    commands = [b for b in DOC.read_text().split("```")[1::2] if "start-message-move-task" in b]
+    assert commands, "the maintenance DLQ keeps its bulk redrive"
+    for block in commands:
+        assert MIGRATIONS.dlq_name not in block
+        assert MAINTENANCE.dlq_name in block

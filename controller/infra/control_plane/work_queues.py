@@ -17,8 +17,10 @@ issues adds its own grant (`grant_send_messages` / `grant_consume_messages`).
 
 A message a worker fails to process becomes visible again after the visibility timeout. After
 `MAX_RECEIVE_COUNT` receives SQS moves it to the DLQ, where it stays for 14 days (the SQS
-maximum), and the DLQ's alarm goes off. Once the cause is fixed, move the messages back with
-`aws sqs start-message-move-task` (see docs/interfaces/work-queues.md).
+maximum), and the DLQ's alarm goes off. Once the cause is fixed, maintenance jobs can be moved
+back in bulk (`aws sqs start-message-move-task`). Migration jobs must not be: they carry a Step
+Functions task token that has usually expired by then, so they are retried through CP-11 with a
+fresh token. Runbook in docs/interfaces/work-queues.md.
 
 Names are fixed (like the tables) so the worker cluster stack can build the ARNs without a
 cross-stack reference: the control plane already deploys after the worker cluster and reads
@@ -159,8 +161,8 @@ class WorkQueue(Construct):
             alarm_name=spec.alarm_name,
             alarm_description=(
                 f"{spec.queue_name}: a message failed {MAX_RECEIVE_COUNT} times and is in "
-                f"{spec.dlq_name}. Inspect it, fix the cause, then redrive "
-                "(docs/interfaces/work-queues.md)."
+                f"{spec.dlq_name}. Follow the runbook in docs/interfaces/work-queues.md "
+                "(migrations: never bulk redrive)."
             ),
             metric=self.dlq.metric_approximate_number_of_messages_visible(
                 period=ALARM_PERIOD, statistic="Maximum"
