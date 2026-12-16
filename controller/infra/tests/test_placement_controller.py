@@ -126,7 +126,8 @@ def test_worker_cluster_inputs_come_from_ssm(stack_json):
         assert name in defaults
 
 
-@pytest.mark.parametrize("role", ["PlacementControllerAssign", "PlacementControllerPlan"])
+@pytest.mark.parametrize("role", ["PlacementControllerAssign", "PlacementControllerPlanFunction",
+                                  "PlacementControllerPlanFailoverFunction"])
 def test_ecs_access_is_scoped_to_worker_cluster(stack_json, role):
     statements = _policy_statements(stack_json, role)
     (list_tasks,) = [s for s in statements if "ecs:ListTasks" in _actions(s)]
@@ -138,7 +139,7 @@ def test_ecs_access_is_scoped_to_worker_cluster(stack_json, role):
 def test_controller_never_writes_the_placement_table(stack_json):
     # Every lease write stays with the workers (placement-table.md).
     for role in ("PlacementControllerAssign", "PlacementControllerPlan",
-                 "PlacementControllerMove"):
+                 "PlacementControllerMove", "PlacementControllerFailoverAdopt"):
         actions = {a for s in _policy_statements(stack_json, role) for a in _actions(s)}
         assert not {a for a in actions if a.startswith("dynamodb:")} & {
             "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem",
@@ -147,7 +148,7 @@ def test_controller_never_writes_the_placement_table(stack_json):
 
 
 def test_plan_may_list_only_rebalance_executions(stack_json):
-    statements = _policy_statements(stack_json, "PlacementControllerPlan")
+    statements = _policy_statements(stack_json, "PlacementControllerPlanFunction")
     (listing,) = [s for s in statements if "states:ListExecutions" in _actions(s)]
     assert REBALANCE_STATE_MACHINE_NAME in json.dumps(listing["Resource"])
 
@@ -169,7 +170,7 @@ def test_schedule_is_off_until_workers_can_drain(template):
 
 def test_schedule_can_be_turned_on_with_context():
     rules = _resources(_synth({REBALANCE_ENABLED_CONTEXT: "true"}), "AWS::Events::Rule")
-    (rule,) = rules.values()
+    (rule,) = [r for r in rules.values() if "ScheduleExpression" in r["Properties"]]
     assert rule["Properties"]["State"] == "ENABLED"
     assert json.loads(rule["Properties"]["Targets"][0]["Input"]) == {"dry_run": False}
 

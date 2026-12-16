@@ -101,6 +101,7 @@ leases, so another task can take over without waiting 30 s.
    within ~2 s (the safety margin). Fargate tasks sync with Amazon Time Sync, so this
    should hold. Agree, or switch to a longer margin?
 4. **Finding a dead task's tenants.** No index today, so finding every tenant a task owns
-   needs a `Scan`. If a failover sweep needs this, add a sparse `ByOwner` index on
-   `owner_task` later.
+   needs a `Scan`. The failover sweep (CP-08) scans the whole table on each task stop, which
+   also finds leases a task released on a clean shutdown (an index on `owner_task` would
+   not). Fine at class scale; revisit if the table grows large.
 5. **Lease and renew times** (30 s / 10 s): fine for now?

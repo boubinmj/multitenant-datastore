@@ -1,12 +1,14 @@
-# Placement controller (CP-07)
+# Placement controller (CP-07, CP-08)
 
-Decides which worker task owns each tenant: where a new tenant goes (assign), and which
-tenants move when the tasks are uneven (rebalance). Defined in
+Decides which worker task owns each tenant: where a new tenant goes (assign), which
+tenants move when the tasks are uneven (rebalance), and where the tenants of a stopped task go
+(failover, CP-08). Defined in
 `controller/infra/control_plane/placement_controller.py` (`ControlPlaneStack`), code in
 `controller/infra/lambdas/placement/`.
 
 **Status: PROPOSED.** The rebalance needs two worker endpoints that don't exist yet
-(`drain`, CL-10; `adopt`, CL-06). Until they do, the schedule stays off. Open questions are at
+(`drain`, CL-10; `adopt`, CL-06), and failover needs `adopt`. Until they do, the rebalance
+schedule and the failover rule stay off. Open questions are at
 the end.
 
 ## Who writes the placement table
@@ -20,8 +22,8 @@ Because the epoch goes up on every acquire, each move bumps the epoch by exactly
 ## Load
 
 Load = the number of live leases a running task holds. Every tenant counts the same for now.
-Leases on an address that is not a running ECS task are ignored (failover, CP-08, handles
-those once they expire).
+Leases on an address that is not a running ECS task are ignored (failover, CP-08, below,
+handles those once they expire).
 
 ## Assign (new tenants)
 
@@ -180,6 +182,130 @@ Without the flag:
 The tenant is unavailable from step 2 of drain until adopt answers; the router returns
 `503 TENANT_UNAVAILABLE` after its short retry in between.
 
+## Failover on task stop (CP-08)
+
+When a worker task stops (crash, `StopTask`, a failed health check, scale-in, a deploy), its
+tenants are placed on the running tasks once their leases have expired. There is no source to
+drain: each new owner restores from what the old owner had already replicated to S3.
+
+| | |
+|---|---|
+| Trigger | EventBridge rule `WorkerTaskStopped`: `aws.ecs` "ECS Task State Change", `lastStatus` `STOPPED`, the worker cluster, `group` `service:<worker service>`. Input `{"trigger": {"task_arn", "time"}}` |
+| State machine | `mtdb-dev-placement-failover` |
+| Lambdas | `mtdb-dev-placement-plan-failover` (outside the VPC: ECS + DynamoDB), `mtdb-dev-placement-failover-adopt` (inside the worker VPC) |
+| Switch | the rule is created **disabled**; turn it on with the CDK context value `placementFailoverEnabled=true` once the workers have `adopt` (CL-06) |
+
+```
+PlanFailover ──► LeasesExpired?
+                  ├─ wait_seconds > 0 ─► WaitForLeases ─► PlanFailover
+                  ├─ no adoptions ─► NothingToFailOver
+                  └─ adoptions ─► AdoptEach (Map, 4 at a time) ─► FailedOver
+
+AdoptEach item:
+  AdoptTenant ─► AdoptSettled?
+                  ├─ reconcile_more ─► WaitToReconcileAdopt (30 s) ─► ReconcileAdopt ─► AdoptSettled?
+                  └─ otherwise ─► AdoptDone
+```
+
+### Plan: which tenants, and where
+
+The stop event is only the trigger. The plan sweeps the whole placement table each time, so a
+task that shut down cleanly (it released its leases, so the items no longer name it) and two
+tasks stopping close together are both covered. Only tenants whose status is `ACTIVE` or
+`SUSPENDED` need an owner; `PROVISIONING` and `DELETING` belong to their workflows (CP-05,
+CP-06), and `DELETED` needs none.
+
+| Placement item | Meaning | What the plan does |
+|---|---|---|
+| live lease, `owner_addr` is a RUNNING task | healthy | nothing; counts as that task's load |
+| live lease, `owner_addr` is not a RUNNING task | held by a stopped (or still stopping) task | wait until the latest such `lease_until` + 3 s (clock skew), then plan again. Nobody can acquire before then |
+| no owner, or `lease_until` in the past, and an `epoch` | **orphaned** | adopt on a running task |
+| no `epoch` (never acquired) | never placed | left to provisioning; listed in `never_placed` |
+
+After 10 waits the plan goes ahead with the orphans it has and lists the rest in
+`held_by_stopped`, logged at ERROR (a lease that keeps being renewed by a task ECS no longer
+reports as RUNNING). With orphans but no running task (the service is still starting a
+replacement) the plan raises `NoWorkerAvailable`, which the workflow retries for about 20
+minutes.
+
+Each orphan goes to the running task with the fewest tenants, counting the orphans already
+given out in this run, so a dead task's tenants spread over the survivors. Two more tasks in
+that order are kept as fallbacks. One adoption is `{"tenant_id", "from_epoch", "from_addr",
+"to_addr", "candidates"}`, with `from_epoch` = the item's current `epoch` and `from_addr` the
+last owner (for the logs only; the controller never calls it).
+
+### Adopt: one tenant
+
+`POST http://{to_addr}/tenants/{id}/adopt` with `{"from_epoch": e}`: the **same** request as the
+rebalance's step 2. The target acquires (epoch `e+1`, a conditional write, so only one task can
+win), restores from `gen-{e}` and serves.
+
+| Answer | Outcome |
+|---|---|
+| `200 {"epoch"}` | `adopted` |
+| `409 WRONG_OWNER` | `owner_changed`: another task holds the lease (another failover run, a rebalance). Nothing more done, never a second adopt |
+| another error, or not sent (refused, unreachable) | the task did not take the lease: try the next candidate. None left: `unplaced`, logged at ERROR |
+| `503`, or no reply (timeout, reset) | `adopt_pending`: that task may hold the lease and be restoring |
+
+Reconcile an `adopt_pending` adoption (every 30 s, up to 20 times): a **check-only** adopt to
+the pending task. `200` is `adopted`; `503` or no reply stays pending; `409 WRONG_OWNER` means
+it does not hold the lease (its restore failed and released it, or another task holds it), so
+the remaining candidates get a normal adopt as above. So a task that released after a failed
+restore is never made to restore again.
+
+Every output also has `epoch`, `detail`, `tried`, `reconcile_attempts` and `reconcile_more`.
+An `unplaced` tenant stays orphaned: the next failover run, or the orphan sweep (CP-09), places
+it. CP-09 can be a schedule on this same workflow.
+
+### Concurrent runs
+
+Each stopped task starts its own run, and runs are not serialised. That is safe: every adopt
+acquires with the conditional write of the lease protocol, so when two runs (or a run and a
+rebalance move whose source has just released) pick the same orphan, one task wins and the
+other answers `409 WRONG_OWNER` (`owner_changed`). The cost is that two runs may pile a few
+tenants onto the same task; the next rebalance evens it out.
+
+### What the worker must provide (CL-06)
+
+Nothing beyond `adopt` as specified below, including `check_only`. For failover specifically:
+
+1. **Restore without a final sync.** The old owner never drained, so `gen-{e}` ends at its last
+   Litestream sync. Restore the latest state there (snapshot + WAL); writes after that sync are
+   lost (the RPO, CL-07).
+2. **Acquire only an expired or released lease**, as `acquire` already does. The controller
+   relies on this to never make two owners.
+3. **Release on a failed restore and answer `5xx`**, so the controller tries the next task.
+4. A **stopped task's stale writes are fenced**: it can only write under `gen-{e}`, which the
+   new owner (`gen-{e+1}`) never reads (CL-05).
+
+Proposed (open question 5 below): acquire on `adopt` only if the item's epoch is still
+`from_epoch`, answering `409 WRONG_OWNER` otherwise. Today a target whose acquire lands on a
+later epoch (someone acquired and released in between) would restore an older generation.
+
+### Testing it on AWS (the issue's "tested by killing a task")
+
+With `adopt` deployed and `placementFailoverEnabled=true`:
+
+```sh
+# 1. Note a tenant's owner and epoch.
+aws dynamodb get-item --region us-east-2 --table-name mtdb-dev-placement \
+  --key '{"tenant_id": {"S": "acme-corp"}}' --consistent-read
+# 2. Kill the task that owns it (no clean shutdown of the app is guaranteed).
+aws ecs stop-task --region us-east-2 --cluster <cluster> --task <task id> --reason "CP-08 test"
+# 3. Watch the run: it waits for the lease (about 30 s), then adopts.
+aws stepfunctions list-executions --region us-east-2 \
+  --state-machine-arn arn:aws:states:us-east-2:<account>:stateMachine:mtdb-dev-placement-failover
+# 4. The item now names a running task, with epoch + 1, and queries for the tenant succeed.
+```
+
+A run can also be started by hand (it ignores the trigger's contents):
+
+```sh
+aws stepfunctions start-execution --region us-east-2 \
+  --state-machine-arn arn:aws:states:us-east-2:<account>:stateMachine:mtdb-dev-placement-failover \
+  --input '{"trigger": {"task_arn": "manual"}}'
+```
+
 ## Deploy inputs
 
 The same SSM parameters as the provision workflow (`/mtdb/dev/worker-cluster/vpc-id`,
@@ -193,3 +319,7 @@ ControlPlaneStack.
 3. **Concurrent provisions** can both pick the same least-loaded task (the count only changes
    once the lease exists). Fine at class scale, and the next rebalance evens it out.
 4. **Schedule.** Every 10 minutes, 3 moves, gap 2: fine for now?
+5. **Epoch check on adopt.** Should `adopt` acquire only while the item's epoch is still
+   `from_epoch` (409 otherwise)? It closes the gap above for failover and for rebalance.
+6. **Failover waits.** It waits out a stopped task's lease (up to 30 s + 3 s) rather than
+   asking the task. Fine, or should a cleanly stopping task's release be relied on?
