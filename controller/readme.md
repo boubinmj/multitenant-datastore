@@ -7,12 +7,17 @@ CDK app in `controller/infra` (stack `ControlPlaneStack`, us-east-2).
 - CP-04 tenant API Lambda (`mtdb-dev-tenant-api`): admin routes behind the edge, contract in [docs/interfaces/tenant-api.md](../docs/interfaces/tenant-api.md).
   Code in `infra/lambdas/tenant_api/handler.py`; ARN published to SSM at
   `/mtdb/dev/control-plane/tenant-api-lambda-arn`. Starts the `mtdb-dev-provision-tenant` and
-  `mtdb-dev-delete-tenant` state machines. The delete one is a placeholder (it only flips the
-  status) until CP-06.
+  `mtdb-dev-delete-tenant` state machines. Suspend / resume are plain status writes (no workflow).
 - CP-05 provision workflow (`mtdb-dev-provision-tenant`): per-tenant KMS key, owner, `.db` on the
   owner, ACTIVE, rollback on failure. Steps and deploy order in
   [docs/interfaces/provision-workflow.md](../docs/interfaces/provision-workflow.md).
   Code in `infra/control_plane/provision_workflow.py` and `infra/lambdas/provision/`.
+- CP-06 delete workflow (`mtdb-dev-delete-tenant`): drop the tenant on the workers
+  (`DELETE /tenants/{id}`, not built on the workers yet: until it is, a delete stops there with
+  the tenant still DELETING and its backups intact), delete `tenants/{id}/` in S3, schedule
+  the KMS key for deletion, DELETED. Steps, the worker contract and how suspend works in
+  [docs/interfaces/delete-workflow.md](../docs/interfaces/delete-workflow.md).
+  Code in `infra/control_plane/delete_workflow.py` and `infra/lambdas/delete/`.
 - CP-07 placement controller: assign (`mtdb-dev-placement-assign`, the provision workflow's
   PickOwner) and rebalance (`mtdb-dev-placement-rebalance`, drain on the old owner, adopt on the
   new one, epoch + 1). Contract and the worker endpoints it needs in

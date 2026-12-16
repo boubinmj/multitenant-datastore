@@ -49,7 +49,7 @@ from constructs import Construct
 # The whole lambdas/ folder is the asset (the handlers import `placement.fleet` etc. as a
 # package); the other Lambdas' folders are left out.
 LAMBDAS_DIR = Path(__file__).resolve().parent.parent / "lambdas"
-OTHER_LAMBDA_DIRS = ["tenant_api", "provision"]
+OTHER_LAMBDA_DIRS = ["tenant_api", "provision", "delete"]
 
 ASSIGN_FUNCTION_NAME = "mtdb-dev-placement-assign"
 PLAN_FUNCTION_NAME = "mtdb-dev-placement-plan-rebalance"

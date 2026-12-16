@@ -14,8 +14,9 @@ from worker_cluster.storage import TenantStorage
 TENANTS_TABLE_NAME = "mtdb-dev-tenants"
 PLACEMENT_TABLE_NAME = "mtdb-dev-placement"
 
-# Read by the control plane's provision workflow (controller/infra/control_plane/
-# provision_workflow.py, WORKER_*_PARAMETER) at its deploy time.
+# Read by the control plane's provision and delete workflows (controller/infra/control_plane/
+# provision_workflow.py WORKER_*_PARAMETER, delete_workflow.py TENANT_BUCKET_NAME_PARAMETER)
+# at its deploy time.
 SSM_PREFIX = "/mtdb/dev/worker-cluster"
 
 
@@ -129,6 +130,8 @@ class WorkerClusterStack(Stack):
             ),
             ("ClusterNameParam", "cluster-name", self.workers.cluster.cluster_name),
             ("ServiceNameParam", "service-name", self.workers.service.service_name),
+            # CP-06 delete workflow: removes tenants/{id}/ when a tenant is deleted.
+            ("TenantBucketNameParam", "tenant-bucket-name", self.storage.bucket.bucket_name),
         ):
             ssm.StringParameter(
                 self, construct_id, parameter_name=f"{SSM_PREFIX}/{name}", string_value=value
