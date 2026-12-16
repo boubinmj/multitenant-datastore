@@ -877,8 +877,9 @@ def test_post_json_marks_a_timeout_but_not_a_refused_connection():
 class DroppingWorker:
     """Reads each request, then breaks the connection instead of answering.
 
-    `how`: "reset" (RST), "close" (closed with no answer) or "partial" (headers promising a
-    body that never comes). `answers` are sent, in order, before it starts dropping.
+    `how`: "reset" (RST), "close" (closed with no answer), "partial" (200 headers promising a
+    body that never comes) or "partial_error" (the same with 503 headers, read by urllib's
+    HTTPError path). `answers` are sent, in order, before it starts dropping.
     """
 
     def __init__(self, how, answers=()):
@@ -920,6 +921,9 @@ class DroppingWorker:
                                     struct.pack("ii", 1, 0))
                 elif self.how == "partial":
                     conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                elif self.how == "partial_error":
+                    conn.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
+                                 b"Content-Length: 100\r\n\r\n{\"error\"")
 
     def close(self):
         self.sock.close()
@@ -939,7 +943,7 @@ def dropping():
         w.close()
 
 
-@pytest.mark.parametrize("how", ["reset", "close", "partial"])
+@pytest.mark.parametrize("how", ["reset", "close", "partial", "partial_error"])
 def test_post_json_marks_a_broken_reply_as_maybe_received(dropping, how):
     w = dropping(how)
     with pytest.raises(move_tenant.NoAnswer) as e:
@@ -952,7 +956,7 @@ def test_refused_adopt_is_still_a_plain_failure():
     assert move_tenant._adopt(_closed_port(), "acme-corp", EPOCH, 1)[0] == "failed"
 
 
-@pytest.mark.parametrize("how", ["reset", "close", "partial"])
+@pytest.mark.parametrize("how", ["reset", "close", "partial", "partial_error"])
 def test_final_target_probe_reset_mid_response_is_pending(worker, dropping, how):
     # The first adopt on the target fails cleanly; the final probe reaches the target, which
     # may then take the lease and start a restore, but the connection breaks before the reply.

@@ -144,10 +144,14 @@ def post_json(url: str, body: dict, timeout: float) -> tuple[int, dict]:
         headers={"Content-Type": "application/json"},
     )
     try:
-        with _opener.open(req, timeout=timeout) as resp:
-            status, raw = resp.status, resp.read()
-    except urllib.error.HTTPError as e:
-        status, raw = e.code, e.read()
+        try:
+            with _opener.open(req, timeout=timeout) as resp:
+                status, raw = resp.status, resp.read()
+        except urllib.error.HTTPError as e:
+            # An error status: its body is read from the same connection and can time out,
+            # reset or come short like any other, so read it inside the outer handler.
+            with e:
+                status, raw = e.code, e.read()
     except (OSError, http.client.HTTPException) as e:
         # URLError (an OSError) wraps errors while connecting or sending; a timeout, reset or
         # half-read answer while reading comes as TimeoutError, ConnectionResetError,
