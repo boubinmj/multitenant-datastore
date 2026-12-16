@@ -1092,3 +1092,49 @@ def test_target_probes_after_the_first_adopt_are_check_only(worker):
     move_tenant.lambda_handler(out)
     assert target.calls[-1] == (ADOPT, {"from_epoch": EPOCH, "check_only": True})
     assert all(body == {"from_epoch": EPOCH} for _, body in source.calls[1:])
+
+
+# ---- EPOCH_MISMATCH (adopt acquires only while the epoch is still from_epoch) ---------------
+
+
+def _mismatch(epoch):
+    return (409, {"error": {"code": "EPOCH_MISMATCH", "message": "no", "request_id": "r"},
+                  "epoch": epoch})
+
+
+def test_target_epoch_mismatch_rolls_back_to_the_source_at_the_current_epoch(worker):
+    # The target acquired (e+1), failed its restore and released: the source's adopt-back at e
+    # is refused, so it is sent once more at the epoch the source reported.
+    def source_adopt(body):
+        if body["from_epoch"] == EPOCH:
+            return _mismatch(EPOCH + 1)
+        return _adopted(body["from_epoch"] + 1)
+
+    source = worker({DRAIN: RELEASED, ADOPT: source_adopt})
+    target = worker({ADOPT: _mismatch(EPOCH + 1)})
+
+    out = _move(source.addr, target.addr)
+    assert out["outcome"] == move_tenant.ROLLED_BACK
+    assert out["epoch"] == EPOCH + 2
+    assert [body for path, body in source.calls if path == ADOPT] == [
+        {"from_epoch": EPOCH}, {"from_epoch": EPOCH + 1},
+    ]
+
+
+def test_source_refusing_every_epoch_is_epoch_changed(worker):
+    source = worker({DRAIN: RELEASED, ADOPT: lambda body: _mismatch(body["from_epoch"] + 1)})
+    target = worker({ADOPT: (500, {"error": {"code": "RESTORE_FAILED"}})})
+
+    out = _move(source.addr, target.addr)
+    assert out["outcome"] == move_tenant.EPOCH_CHANGED
+    assert len([p for p in source.paths() if p == ADOPT]) == 2  # one retry, never a loop
+
+
+def test_epoch_mismatch_without_an_epoch_is_not_retried(worker):
+    source = worker({DRAIN: RELEASED,
+                     ADOPT: (409, {"error": {"code": "EPOCH_MISMATCH"}})})
+    target = worker({ADOPT: (500, {})})
+
+    out = _move(source.addr, target.addr)
+    assert out["outcome"] == move_tenant.EPOCH_CHANGED
+    assert len([p for p in source.paths() if p == ADOPT]) == 1

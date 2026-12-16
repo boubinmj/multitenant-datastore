@@ -29,6 +29,26 @@ An EventBridge rule runs the workflow every REBALANCE_EVERY. It is created DISAB
 workers have the drain and adopt endpoints (CL-10, CL-06); set the CDK context value
 `placementRebalanceEnabled=true` (cdk.json or `-c`) to turn it on. The workflow can always be
 started by hand, and `{"dry_run": true}` shows the plan without moving anything.
+
+Failover (CP-08): state machine `mtdb-dev-placement-failover`, started by an EventBridge rule on
+every ECS "Task State Change" to STOPPED for a worker task of the service.
+
+    PlanFailover ──► LeasesExpired?
+                      ├─ wait_seconds > 0 ─► WaitForLeases ─► PlanFailover
+                      ├─ no adoptions ─► NothingToFailOver (Succeed)
+                      └─ otherwise ─► AdoptEach (Map) ─► PlanFailover (the next round)
+
+    AdoptEach item: AdoptTenant ─► AdoptSettled?
+                                    ├─ reconcile_more ─► WaitToReconcileAdopt ─► ReconcileAdopt ─┐
+                                    │        ▲───────────────────────────────────────────────────┘
+                                    └─ otherwise ─► AdoptDone
+
+PlanFailover (outside the VPC) sweeps the placement table: tenants that need an owner and have
+no live lease get a new owner; leases still held by a task that is no longer running are waited
+out first (no task can acquire before they expire). AdoptTenant (inside the VPC) sends the same
+`adopt` as the rebalance to the new owner: it acquires (epoch e+1) and restores gen-e. No drain:
+the old owner is gone. The rule is created DISABLED until the workers have `adopt` (CL-06); set
+`placementFailoverEnabled=true` to turn it on.
 """
 
 from pathlib import Path
@@ -79,6 +99,22 @@ ROLLBACK_INTERVAL_SECONDS = 10
 # every RECONCILE_EVERY, at most RECONCILE_MAX_ATTEMPTS times (about 10 minutes).
 RECONCILE_EVERY = Duration.seconds(30)
 RECONCILE_MAX_ATTEMPTS = 20
+
+# ---- failover (CP-08) ----
+PLAN_FAILOVER_FUNCTION_NAME = "mtdb-dev-placement-plan-failover"
+FAILOVER_ADOPT_FUNCTION_NAME = "mtdb-dev-placement-failover-adopt"
+FAILOVER_STATE_MACHINE_NAME = "mtdb-dev-placement-failover"
+FAILOVER_ENABLED_CONTEXT = "placementFailoverEnabled"
+# Adopt this many orphaned tenants at once. Each one is a restore from S3 on its new owner, and
+# they are spread over the running tasks.
+FAILOVER_CONCURRENCY = 4
+# Targets tried per tenant (the chosen task + fallbacks, policy.FAILOVER_FALLBACKS).
+FAILOVER_TARGETS = 3
+# Orphans with no running task to go to (the service is still starting a replacement): plan
+# again after 30 s, growing, for about 20 minutes.
+NO_WORKER_RETRY_INTERVAL = Duration.seconds(30)
+NO_WORKER_RETRY_ATTEMPTS = 10
+NO_WORKER_RETRY_BACKOFF = 1.5
 
 
 class PlacementController(Construct):
@@ -288,6 +324,193 @@ class PlacementController(Construct):
                 targets.SfnStateMachine(
                     self.rebalance_state_machine,
                     input=events.RuleTargetInput.from_object({"dry_run": False}),
+                )
+            ],
+        )
+
+        self._build_failover(
+            code=code,
+            fleet_env=fleet_env,
+            cluster_name=cluster_name,
+            service_name=service_name,
+            tenants_table=tenants_table,
+            placement_table=placement_table,
+            vpc=vpc,
+            subnet=subnet,
+        )
+
+    # ---- failover (CP-08) -----------------------------------------------------------------
+
+    def _build_failover(
+        self,
+        *,
+        code: _lambda.Code,
+        fleet_env: dict,
+        cluster_name: str,
+        service_name: str,
+        tenants_table: dynamodb.ITable,
+        placement_table: dynamodb.ITable,
+        vpc: ec2.IVpc,
+        subnet: ec2.ISubnet,
+    ) -> None:
+        stack = Stack.of(self)
+
+        self.plan_failover = self._function(
+            "PlanFailoverFunction",
+            PLAN_FAILOVER_FUNCTION_NAME,
+            "placement.plan_failover.lambda_handler",
+            code,
+            description="CP-08: find tenants whose owner stopped and choose new owners",
+            environment={**fleet_env, "TENANTS_TABLE_NAME": tenants_table.table_name},
+        )
+        placement_table.grant_read_data(self.plan_failover)
+        tenants_table.grant_read_data(self.plan_failover)
+        self._allow_ecs_reads(self.plan_failover, cluster_name)
+
+        self.failover_security_group = ec2.SecurityGroup(
+            self,
+            "FailoverAdoptSg",
+            vpc=vpc,
+            description="CP-08 failover_adopt Lambda: outbound to the worker API only",
+            allow_all_outbound=False,
+        )
+        self.failover_security_group.add_egress_rule(
+            ec2.Peer.any_ipv4(), ec2.Port.tcp(WORKER_PORT), "Worker API (adopt)"
+        )
+        # DynamoDB through the VPC's gateway endpoint (the VPC has no NAT or internet gateway),
+        # to read the placement item when a pending task stops answering.
+        self.failover_security_group.add_egress_rule(
+            ec2.Peer.any_ipv4(), ec2.Port.tcp(443), "DynamoDB (gateway endpoint)"
+        )
+        self.failover_adopt = self._function(
+            "FailoverAdoptFunction",
+            FAILOVER_ADOPT_FUNCTION_NAME,
+            "placement.failover_adopt.lambda_handler",
+            code,
+            description="CP-08: adopt one orphaned tenant on a running worker task",
+            environment={
+                "PLACEMENT_TABLE_NAME": placement_table.table_name,
+                "ADOPT_TIMEOUT_SECONDS": str(ADOPT_TIMEOUT_SECONDS),
+                "RECONCILE_MAX_ATTEMPTS": str(RECONCILE_MAX_ATTEMPTS),
+            },
+            # Worst case: one adopt per target, each up to the adopt timeout.
+            timeout=Duration.seconds(FAILOVER_TARGETS * ADOPT_TIMEOUT_SECONDS + 30),
+            vpc=vpc,
+            vpc_subnets=ec2.SubnetSelection(subnets=[subnet]),
+            security_groups=[self.failover_security_group],
+        )
+        # GetItem only, never a write: every lease write stays with the workers.
+        self.failover_adopt.add_to_role_policy(
+            iam.PolicyStatement(actions=["dynamodb:GetItem"], resources=[placement_table.table_arn])
+        )
+
+        plan = tasks.LambdaInvoke(
+            self,
+            "PlanFailover",
+            lambda_function=self.plan_failover,
+            payload=sfn.TaskInput.from_json_path_at("$"),
+            output_path="$.Payload",
+        )
+        plan.add_retry(
+            errors=["NoWorkerAvailable"],
+            interval=NO_WORKER_RETRY_INTERVAL,
+            max_attempts=NO_WORKER_RETRY_ATTEMPTS,
+            backoff_rate=NO_WORKER_RETRY_BACKOFF,
+        )
+        wait_for_leases = sfn.Wait(
+            self, "WaitForLeases", time=sfn.WaitTime.seconds_path("$.wait_seconds")
+        )
+        wait_for_leases.next(plan)
+
+        adopt = tasks.LambdaInvoke(
+            self,
+            "AdoptTenant",
+            lambda_function=self.failover_adopt,
+            payload=sfn.TaskInput.from_json_path_at("$"),
+            output_path="$.Payload",
+            # Retries are safe: adopt is idempotent on a task that already holds the lease,
+            # and a task that does not gets WRONG_OWNER from the conditional acquire.
+        )
+        reconcile = tasks.LambdaInvoke(
+            self,
+            "ReconcileAdopt",
+            lambda_function=self.failover_adopt,
+            payload=sfn.TaskInput.from_json_path_at("$"),
+            output_path="$.Payload",
+        )
+        settled = sfn.Choice(self, "AdoptSettled")
+        wait = sfn.Wait(
+            self, "WaitToReconcileAdopt", time=sfn.WaitTime.duration(RECONCILE_EVERY)
+        )
+        adopt.next(settled)
+        wait.next(reconcile)
+        reconcile.next(settled)
+        settled.when(sfn.Condition.boolean_equals("$.reconcile_more", True), wait).otherwise(
+            sfn.Pass(self, "AdoptDone")
+        )
+        adopt_each = sfn.Map(
+            self,
+            "AdoptEach",
+            items_path="$.adoptions",
+            max_concurrency=FAILOVER_CONCURRENCY,
+            result_path="$.results",
+        )
+        adopt_each.item_processor(adopt)
+
+        expired = (
+            sfn.Choice(self, "LeasesExpired")
+            .when(sfn.Condition.number_greater_than("$.wait_seconds", 0), wait_for_leases)
+            .when(
+                sfn.Condition.is_not_present("$.adoptions[0]"),
+                sfn.Succeed(self, "NothingToFailOver"),
+            )
+            # Plan again after every round: it re-reads the placement table, so adoptions that
+            # hit EPOCH_MISMATCH, were left unplaced or lost their new owner are replanned from
+            # the current epoch. plan_failover stops adopting after MAX_ROUNDS rounds.
+            .otherwise(adopt_each.next(plan))
+        )
+        plan.next(expired)
+
+        self.failover_state_machine = sfn.StateMachine(
+            self,
+            "FailoverWorkflow",
+            state_machine_name=FAILOVER_STATE_MACHINE_NAME,
+            comment="CP-08: re-place the tenants of a stopped worker task once its leases expire",
+            definition_body=sfn.DefinitionBody.from_chainable(plan),
+            timeout=Duration.hours(1),
+            tracing_enabled=True,
+        )
+
+        # Every worker task of the service that stops: crashed, killed, scaled in, replaced.
+        cluster_arn = stack.format_arn(
+            service="ecs", resource="cluster", resource_name=cluster_name
+        )
+        enabled = str(self.node.try_get_context(FAILOVER_ENABLED_CONTEXT)).lower() == "true"
+        self.failover_rule = events.Rule(
+            self,
+            "WorkerTaskStopped",
+            description="CP-08: start the failover workflow when a worker task stops",
+            enabled=enabled,
+            event_pattern=events.EventPattern(
+                source=["aws.ecs"],
+                detail_type=["ECS Task State Change"],
+                detail={
+                    "clusterArn": [cluster_arn],
+                    "group": [f"service:{service_name}"],
+                    "lastStatus": ["STOPPED"],
+                },
+            ),
+            targets=[
+                targets.SfnStateMachine(
+                    self.failover_state_machine,
+                    input=events.RuleTargetInput.from_object(
+                        {
+                            "trigger": {
+                                "task_arn": events.EventField.from_path("$.detail.taskArn"),
+                                "time": events.EventField.from_path("$.time"),
+                            }
+                        }
+                    ),
                 )
             ],
         )

@@ -5,6 +5,8 @@ same; per-tenant weights (size, request rate) can replace the count later withou
 the callers.
 
 - New tenants: least-loaded running task first, ties broken by address so the order is stable.
+- Failover (CP-08): each orphaned tenant goes to the least-loaded running task, counting the
+  tenants already given out in the same run, with the next tasks in that order as fallbacks.
 - Rebalance: while the busiest and the idlest running task differ by `threshold` tenants or
   more, move one movable tenant from the busiest to the idlest. At most `max_moves` per run.
   A gap smaller than `threshold` is left alone, so a run never undoes the previous one.
@@ -88,3 +90,28 @@ def load_after(tasks: list[str], owned: dict[str, list[str]], moves: list[Move])
         counts[move.from_addr] -= 1
         counts[move.to_addr] += 1
     return counts
+
+
+# Fallback targets per orphaned tenant: the chosen task plus this many more, tried in order
+# when a task answers the adopt with an error.
+FAILOVER_FALLBACKS = 2
+
+
+def assign_orphans(
+    tasks: list[str], load: Counter, tenants: list[str], *, fallbacks: int = FAILOVER_FALLBACKS
+) -> dict[str, list[str]]:
+    """tenant_id -> running task addresses to try, best first.
+
+    Tenants are placed one by one (sorted by id, so the result is stable), each on the task
+    with the fewest tenants counting the ones placed before it, so a dead task's tenants are
+    spread over the survivors instead of all landing on the idlest one.
+    """
+    load = Counter(load)
+    out: dict[str, list[str]] = {}
+    for tenant in sorted(set(tenants)):
+        ranked = rank_for_new_tenant(tasks, load)
+        if not ranked:
+            return {}
+        out[tenant] = ranked[: 1 + fallbacks]
+        load[ranked[0]] += 1
+    return out

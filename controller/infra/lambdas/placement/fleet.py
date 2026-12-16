@@ -1,7 +1,7 @@
 """CP-07: what the placement controller reads. ECS for the running worker tasks, the placement
 table for who owns what, the tenants table for status. No writes here.
 
-Shared by `assign` and `plan_rebalance`, which run OUTSIDE the worker VPC (the VPC has no ECS
+Shared by `assign`, `plan_rebalance` and `plan_failover` (CP-08), which run OUTSIDE the worker VPC (the VPC has no ECS
 endpoint). The attribute names are copied from control_plane/placement_table.py and
 tenants_table.py; tests/test_placement_lambdas.py checks that they match.
 """
@@ -150,6 +150,53 @@ def live_leases(table: str, now: int) -> list[Lease]:
                 out.append(lease)
         if "LastEvaluatedKey" not in page:
             return sorted(out, key=lambda lease: lease.tenant_id)
+        kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+@dataclass(frozen=True)
+class Placement:
+    """One placement-table item as it is now, live or not (CP-08 failover reads all of them)."""
+
+    tenant_id: str
+    epoch: int | None  # None: never acquired
+    owner_task: str | None  # None: released (or never owned)
+    owner_addr: str | None
+    lease_until: int | None
+
+    def is_free(self, now: int, margin_ms: int = 0) -> bool:
+        """No owner, or the lease ran out more than `margin_ms` ago (clock skew)."""
+        return self.owner_task is None or self.lease_until is None or (
+            self.lease_until + margin_ms < now
+        )
+
+
+def _placement(item: dict) -> Placement:
+    return Placement(
+        tenant_id=item[TENANT_KEY]["S"],
+        epoch=int(item[EPOCH]["N"]) if EPOCH in item else None,
+        owner_task=item[OWNER_TASK]["S"] if OWNER_TASK in item else None,
+        owner_addr=item[OWNER_ADDR]["S"] if OWNER_ADDR in item else None,
+        lease_until=int(item[LEASE_UNTIL]["N"]) if LEASE_UNTIL in item else None,
+    )
+
+
+def placement(table: str, tenant_id: str) -> Placement | None:
+    """The tenant's placement item as it is now, live or not (strongly consistent read)."""
+    item = clients().dynamodb.get_item(
+        TableName=table, Key={TENANT_KEY: {"S": tenant_id}}, ConsistentRead=True
+    ).get("Item")
+    return _placement(item) if item else None
+
+
+def placements(table: str) -> list[Placement]:
+    """Every placement item, owned or not, live or expired (consistent Scan)."""
+    kwargs: dict = {"TableName": table, "ConsistentRead": True}
+    out: list[Placement] = []
+    while True:
+        page = clients().dynamodb.scan(**kwargs)
+        out.extend(_placement(item) for item in page.get("Items", []))
+        if "LastEvaluatedKey" not in page:
+            return sorted(out, key=lambda p: p.tenant_id)
         kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
 
