@@ -11,6 +11,7 @@ The worker cluster stores each tenant's data in its own SQLite file and runs SQL
 | Query-task guards | Lease + epoch check, ACTIVE check, `mode=rw`, authorizer, timeout/row/size limits | [service/app/main.py](service/app/main.py) |
 | CL-07 | Litestream replication of each owned tenant to `gen-{epoch}`, per-tenant KMS | [service/app/replication.py](service/app/replication.py) |
 | CL-13 | Point-in-time restore command, nightly restore + `integrity_check`, RPO / RTO measurement | [service/app/pitr.py](service/app/pitr.py), [service/app/verify_backups.py](service/app/verify_backups.py), [infra/worker_cluster/backup_verifier.py](infra/worker_cluster/backup_verifier.py), [scripts/rpo_probe.py](scripts/rpo_probe.py) |
+| CL-14 | Per-tenant metrics (latency, errors, DB size, replication lag, lease age), X-Ray traces of router → worker, CloudWatch dashboard | [service/app/metrics.py](service/app/metrics.py), [service/app/tracing.py](service/app/tracing.py), [infra/worker_cluster/tracing.py](infra/worker_cluster/tracing.py), [infra/worker_cluster/dashboard.py](infra/worker_cluster/dashboard.py) |
 
 ### Layout
 
@@ -24,7 +25,7 @@ worker-cluster/
 
 - **Network** The VPC has no internet gateway and no NAT. Resources inside it reach AWS services only through VPC endpoints:
   - Gateway endpoints (free): S3 and DynamoDB. S3 is also needed for image pulls, because ECR stores image layers in S3.
-  - Interface endpoints: ECR API, ECR Docker registry and CloudWatch Logs.
+  - Interface endpoints: ECR API, ECR Docker registry, CloudWatch Logs and X-Ray (CL-14).
 - **Storage** A private bucket encrypted with the AWS managed key (`aws/s3`), which only accepts HTTPS requests. Keys are laid out like this:
   ```
   tenants/{tenant_id}/gen-{epoch}/ltx/...   (written by Litestream, see Replication)
@@ -160,6 +161,30 @@ To run it now, use the command in the stack output `RunBackupVerifier`. Results 
 | Restore time, small tenant | | Nightly check `RestoreSeconds` | |
 | Restore time, 100 MiB tenant | | Nightly check `RestoreSeconds` | |
 | RTO after a clean shutdown | | Runbook Test 3: stop to first successful query | |
+
+### Observability (CL-14)
+
+**Where to look.** The stack output `DashboardUrl` opens the `<stack>-tenants` CloudWatch dashboard, with one line per tenant on every graph. For traces, open the X-Ray console's **Trace Map** or **Traces** and filter with `annotation.tenant_id = "acme"`.
+
+**Metrics.** The worker and router print [Embedded Metric Format](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Embedded_Metric_Format.html) lines to their logs, and CloudWatch turns those lines into metrics. Because of that, the VPC doesn't need a CloudWatch monitoring endpoint. The lines can also be queried in Logs Insights. Every metric has the dimension `TenantId`. Code: [service/app/metrics.py](service/app/metrics.py).
+
+| Namespace | Metric | When | Meaning |
+|---|---|---|---|
+| `mtdb/router` | `LatencyMs` | Every request | Time spent in the router, including placement lookup, retries and the worker. This is the latency clients see, minus the edge |
+| `mtdb/router` | `Requests`, `Errors`, `ClientErrors` | Every request | Count of requests; `Errors` counts 5xx responses and `ClientErrors` counts 4xx. Error rate = `Errors / Requests` |
+| `mtdb/worker` | `LatencyMs`, `Requests`, `Errors`, `ClientErrors` | Every request | The same, inside the worker (guards + SQLite) |
+| `mtdb/worker` | `DatabaseBytes` | Every heartbeat (10 s) | Size of `{id}.db` plus `-wal` and `-shm` |
+| `mtdb/worker` | `ReplicationLagSeconds` | Every heartbeat | How long the newest write has waited for an upload to `gen-{epoch}`; 0 once one at or after it exists. S3 times are whole seconds, so it reads 0 for anything under about a second |
+| `mtdb/worker` | `LeaseAgeSeconds` | Every heartbeat | Time since this task took the tenant. Resets on takeover |
+| `mtdb/worker` | `LeaseRemainingSeconds` | Every heartbeat | Time until `lease_until`. Normally 20–30 s; nearing 0 means renewals are failing |
+
+Request metrics are only emitted for valid tenant IDs, so arbitrary input never becomes a dimension. Set `METRICS_ENABLED=0` to turn them off.
+
+**Traces.** Each request becomes an X-Ray segment: `tenant-router` in the router and `tenant-worker` in the worker. The router continues the ALB's `X-Amzn-Trace-Id`. Its call to the worker is a remote subsegment, and it passes the trace header on, so one trace shows router → worker, and the trace map links the two services. Because botocore is patched, the DynamoDB placement and tenants reads show up as subsegments. Each segment is annotated with `tenant_id`, and every request is recorded (no sampling) because the service is demo-sized. Code: [service/app/tracing.py](service/app/tracing.py).
+
+Segments go over UDP to an X-Ray daemon sidecar in the same task (`127.0.0.1:2000`). The daemon sends them on through the X-Ray VPC endpoint. The daemon's image is rebuilt from [infra/xray-daemon/Dockerfile](infra/xray-daemon/Dockerfile) as a CDK asset, because the tasks have no internet access and can't pull it from public ECR. The sidecar isn't essential, so if it dies only the traces are lost. Tracing is on only when `XRAY_ENABLED=1`, which CDK sets. Under `docker compose` and in tests it's a no-op.
+
+**Cost.** The X-Ray interface endpoint is about $7/month. Traces and EMF metrics are a few cents a day at demo traffic, but each tenant adds custom metrics (about 11 per tenant).
 
 ### Worker API
 
@@ -298,7 +323,7 @@ cdk bootstrap        # once per account, in us-east-2
 cdk deploy
 ```
 
-The stack outputs `VpcId`, `PrivateSubnetId`, `TenantBucketName`, `ClusterName`, `ServiceName`, `PlacementTableName`, `TenantsTableName`, `RouterAlbDns` and `EdgeDataPlaneContext`, and writes the SSM parameters the control plane needs. Deploy the control plane stack after this one. To check the deploy worked:
+The stack outputs `VpcId`, `PrivateSubnetId`, `TenantBucketName`, `ClusterName`, `ServiceName`, `PlacementTableName`, `TenantsTableName`, `RouterAlbDns`, `EdgeDataPlaneContext`, `DashboardUrl` and `RunBackupVerifier`, and writes the SSM parameters the control plane needs. Deploy the control plane stack after this one. To check the deploy worked:
 
 1. In the ECS console, open the cluster and confirm the service's task is **RUNNING**.
 2. In CloudWatch Logs, open the stack's log group (stream prefix `worker`) and look for `Uvicorn running on http://0.0.0.0:8080`.
@@ -316,7 +341,7 @@ cdk destroy
 
 ### Known limitations
 
-- **Backups exist, but nothing restores them yet.** Litestream copies each tenant to S3, but when a task takes over a tenant it starts with an empty database instead of restoring the previous generation. Until restore-on-acquire exists, a replaced task still means the tenant's data isn't available on the new task, though it's safe in S3.
+- **Reassignment is manual.** `POST /tenants/{id}` restores the newest backup, but nothing calls it automatically when a task is replaced until the placement controller (CP-07) exists. After a deploy or crash, tenants are unavailable (`503 TENANT_UNAVAILABLE`) until they're reassigned.
 - **Replication doesn't run locally.** `docker compose` sets no bucket, so replication is off.
 - **Litestream's behavior on SIGTERM isn't fully confirmed.** Its docs say it does a final sync on "a shutdown signal" without naming which signals. Check the logs on the first real shutdown.
 - **No direct access from outside the VPC.** Clients go through the edge API, its VPC link and the router's internal ALB.

@@ -14,6 +14,7 @@ from constructs import Construct
 
 from worker_cluster.network import WorkerNetwork
 from worker_cluster.storage_layout import MIGRATIONS_PREFIX, TENANTS_PREFIX
+from worker_cluster.tracing import XRAY_ENV, add_xray_daemon
 
 SERVICE_DIR = Path(__file__).resolve().parents[2] / "service"
 API_PORT = 8080
@@ -186,11 +187,21 @@ class WorkerService(Construct):
                 # Optional: LITESTREAM_DEFAULT_KMS_KEY_ID for tenants without their own key.
                 "TENANT_BUCKET_NAME": bucket.bucket_name,
                 "TENANT_BUCKET_REGION": bucket.env.region,
+                # CL-14: send traces to the X-Ray daemon sidecar below.
+                **XRAY_ENV,
             },
             # Time for the shutdown hook: Litestream's final sync (up to 30s) per tenant,
             # in parallel, then lease release. ECS sends SIGKILL after this.
             stop_timeout=Duration.seconds(60),
             logging=ecs.LogDrivers.aws_logs(stream_prefix="worker", log_group=log_group),
+        )
+        # CL-14 metrics need nothing here: they are EMF lines in the worker's own logs,
+        # which CloudWatch turns into mtdb/worker metrics.
+        add_xray_daemon(
+            task_definition,
+            task_role=self.task_role,
+            log_group=log_group,
+            stream_prefix="xray",
         )
 
         # Only reachable from inside the VPC: the router (CL-08), and the controller later.

@@ -40,9 +40,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
+from app import metrics, tracing
 from app.errors import api_error, install_error_handlers
 from app.placement import (
     Lease,
@@ -91,6 +92,9 @@ def _error(status: int, code: str, message: str) -> HTTPException:
 
 _leases: dict[str, Lease] = {}
 _leases_guard = threading.Lock()
+# For metrics (CL-14): when this task took each tenant, and its last write (Unix seconds).
+_acquired_at: dict[str, float] = {}
+_last_write: dict[str, float] = {}
 
 # Litestream replication of owned tenants to S3. None when no bucket is configured
 # (local docker compose, tests).
@@ -163,9 +167,44 @@ def renew_all(placement: PlacementClient) -> None:
         _replicator.reconcile(held_now)
 
 
+def emit_tenant_metrics(placement: PlacementClient) -> None:
+    """Per held tenant, each heartbeat (CL-14): database size, lease age and time left, and
+    replication lag (how long the newest write has waited for its upload to S3)."""
+    with _leases_guard:
+        held = list(_leases.values())
+    now = time.time()
+    for lease in held:
+        tenant_id = lease.tenant_id
+        values: dict[str, tuple[float, str]] = {
+            "LeaseAgeSeconds": (round(now - _acquired_at.get(tenant_id, now), 1), "Seconds"),
+            "LeaseRemainingSeconds": (
+                round((lease.lease_until_ms - placement.now_ms()) / 1000, 1), "Seconds"
+            ),
+        }
+        try:
+            files = db_files(DATA_DIR / f"{tenant_id}.db")
+            size = sum(f.stat().st_size for f in files if f.exists())
+            values["DatabaseBytes"] = (size, "Bytes")
+        except OSError:
+            pass  # file replaced mid-check; next heartbeat
+        if _replicator is not None:
+            try:
+                lag = _replicator.replication_lag(lease, _last_write.get(tenant_id), now)
+                values["ReplicationLagSeconds"] = (round(lag, 1), "Seconds")
+            except Exception:
+                log.exception("measuring replication lag for %s failed", tenant_id)
+        metrics.emit("mtdb/worker", {"TenantId": tenant_id}, values,
+                     epoch=lease.epoch, task_id=TASK_ID)
+
+
 def _heartbeat(placement: PlacementClient, stop: threading.Event) -> None:
     while not stop.wait(RENEW_INTERVAL_SECONDS):
         renew_all(placement)
+        try:
+            emit_tenant_metrics(placement)
+        except Exception:
+            # Metrics must never stop lease renewal.
+            log.exception("emitting tenant metrics failed")
 
 
 @asynccontextmanager
@@ -185,6 +224,7 @@ async def lifespan(_app: FastAPI):
     else:
         _replicator = Replicator(replication_config, kms_key_for=catalog.kms_key_id)
 
+    tracing.init("tenant-worker")
     WORKER_ADDR = own_address(WORKER_PORT)
     log.info("worker task id %s at %s", TASK_ID, WORKER_ADDR or "(no address: not routable)")
     stop = threading.Event()
@@ -388,6 +428,8 @@ def assign_tenant(
         # Before storing the lease, so the heartbeat can't start replicating a stale file.
         _remove_db_files(path)
         _store_lease(lease)
+        _acquired_at[tenant_id] = time.time()
+        _last_write.pop(tenant_id, None)
 
         restored_from = None
         if _replicator is not None:
@@ -417,8 +459,34 @@ def assign_tenant(
 def execute(
     tenant_id: str,
     statement: Statement,
+    request: Request,
     placement: PlacementClient = Depends(get_placement_client),
     catalog: TenantCatalog = Depends(get_tenant_catalog),
+) -> dict:
+    started = time.monotonic()
+    status = 500
+    try:
+        with tracing.segment(
+            "tenant-worker",
+            request.headers.get(tracing.TRACE_HEADER),
+            url=f"/tenants/{tenant_id}/execute",
+            tenant_id=tenant_id,
+        ):
+            result = _execute(tenant_id, statement, placement, catalog)
+        status = 200
+        return result
+    except Exception as exc:
+        status = getattr(exc, "status_code", 500)
+        raise
+    finally:
+        # Only for a valid tenant ID: dimensions must never come from arbitrary input.
+        if TENANT_ID.fullmatch(tenant_id):
+            metrics.emit("mtdb/worker", {"TenantId": tenant_id},
+                         metrics.request_values(status, started), status=status)
+
+
+def _execute(
+    tenant_id: str, statement: Statement, placement: PlacementClient, catalog: TenantCatalog
 ) -> dict:
     path, lease = _guard(tenant_id, placement, catalog)
     with _lock_for(tenant_id):
@@ -434,6 +502,9 @@ def execute(
             # sqlite3 rejects multiple statements in one execute() call.
             cursor = conn.execute(statement.sql, statement.params)
             columns = [col[0] for col in cursor.description] if cursor.description else []
+            if cursor.description is None:
+                # No result set: a write. Replication lag is measured from here.
+                _last_write[tenant_id] = time.time()
             rows = cursor.fetchmany(MAX_ROWS + 1)
             if len(rows) > MAX_ROWS:
                 raise _error(
