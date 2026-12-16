@@ -39,6 +39,7 @@ jobs:
           - worker-cluster/service  # API, leases, guards (moto: no AWS account needed)
           - worker-cluster/infra    # CDK synth assertions (no Docker or AWS needed)
           - controller/infra        # control-plane tables: CDK synth assertions (no AWS needed)
+          - controller/scripts      # end-to-end script logic, against fakes (no AWS needed)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

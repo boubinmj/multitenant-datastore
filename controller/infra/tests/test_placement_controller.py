@@ -170,7 +170,11 @@ def test_schedule_is_off_until_workers_can_drain(template):
 
 def test_schedule_can_be_turned_on_with_context():
     rules = _resources(_synth({REBALANCE_ENABLED_CONTEXT: "true"}), "AWS::Events::Rule")
-    (rule,) = [r for r in rules.values() if "ScheduleExpression" in r["Properties"]]
+    # The CP-13 owner check has its own (always-on) schedule.
+    (rule,) = [
+        r for r in rules.values()
+        if r["Properties"].get("ScheduleExpression") == "rate(10 minutes)"
+    ]
     assert rule["Properties"]["State"] == "ENABLED"
     assert json.loads(rule["Properties"]["Targets"][0]["Input"]) == {"dry_run": False}
 
