@@ -33,8 +33,14 @@ CDK app in `controller/infra` (stack `ControlPlaneStack`, us-east-2).
   [docs/interfaces/work-queues.md](../docs/interfaces/work-queues.md).
   Code in `infra/control_plane/work_queues.py`. No producer or consumer is wired yet.
 
+End-to-end happy path (provision, SQL through the edge, suspend, resume, delete) against the
+deployed stacks: `scripts/e2e_happy_path.py`, steps and expected results in
+[docs/e2e-runbook.md](../docs/e2e-runbook.md). Switches, all off by default:
+`placementRebalanceEnabled`, `placementFailoverEnabled`, `requireWorkerDelete` (CDK context).
+
 ```sh
 make controller-test     # synth assertions, no AWS needed
 make controller-diff     # what a deploy would change
-make controller-deploy
+make controller-deploy   # CDK_ARGS="-c ..." for the switches above
+make controller-e2e      # needs MTDS_ADMIN_USERNAME / MTDS_ADMIN_PASSWORD
 ```

@@ -58,7 +58,7 @@ never reused, so the row stays as it is.
 | `WorkerUnavailable` (owner unreachable, timeout, truncated reply or 5xx) | ReleaseOnWorkers | 4 retries, 5 s, 10 s, 20 s, 40 s. A dead owner's lease lapses in 30 s and it drops off the next list |
 | `WorkerDeleteUnsupported` (the live owner answers `405`, or `404` with no error code: no endpoint) | ReleaseOnWorkers | no retry; fails the run before `DeleteBackups`. Tenant stays `DELETING`, backups and key untouched |
 | unreachable or truncated reply from a task that is **not** the owner | ReleaseOnWorkers | logged in `skipped`; it holds no lease, its file is stale |
-| `405` from a task that is **not** the owner | ReleaseOnWorkers | logged in `unsupported` and skipped (`REQUIRE_WORKER_DELETE = True` makes it fail instead) |
+| `405` from a task that is **not** the owner | ReleaseOnWorkers | logged in `unsupported` and skipped (`-c requireWorkerDelete=true` makes it fail instead) |
 | `TenantNotDeleting` (a worker reads another status) | ReleaseOnWorkers | fails the run: the row and the worker disagree |
 | `BackupDeleteFailed` (S3 refused some keys) | DeleteBackups | 3 retries, 5 s then 10 s then 20 s |
 | Lambda service errors | all Lambdas | CDK defaults |
@@ -105,8 +105,9 @@ WORKFLOW_FAILED`), so don't retry a delete in a loop before the worker change sh
 
 A tenant with **no live owner** (never placed, or its lease already released or lapsed) is not
 blocked: nobody replicates it, so a `405` from the other tasks is only logged in `unsupported`.
-Set `REQUIRE_WORKER_DELETE = True` in `delete_workflow.py` once every worker has the endpoint, so
-those fail too instead of leaving stale files.
+Deploy with the CDK context value `requireWorkerDelete=true` (or set `REQUIRE_WORKER_DELETE = True`
+in `delete_workflow.py`) once every worker has the endpoint, so those fail too instead of leaving
+stale files.
 
 ## Cross-stack inputs (SSM)
 
