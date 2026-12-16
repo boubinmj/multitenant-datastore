@@ -7,6 +7,8 @@
 """
 
 import json
+import socket
+import struct
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -602,7 +604,7 @@ class World:
         if worker == "target":
             self.target_since = self.clock.now
             if self.restore_seconds > timeout:
-                raise move_tenant.NoAnswer("timed out", timed_out=True)
+                raise move_tenant.NoAnswer("timed out")
             self._settle()
             if self.holder is None:
                 return 500, {"error": {"code": "RESTORE_FAILED"}}
@@ -767,8 +769,8 @@ def test_rollback_gives_up_after_the_window_when_nobody_owns_it(clock, monkeypat
     def script(url, body, timeout):
         if url.endswith("/drain"):
             return 200, {"released": True}
-        if "10.0.0.2" in url:  # target: down
-            raise move_tenant.NoAnswer("refused")
+        if "10.0.0.2" in url:  # target: down, the request never reaches it
+            raise move_tenant.NoAnswer("refused", maybe_received=False)
         return 409, {"error": {"code": "WRONG_OWNER"}}  # source: someone holds it
 
     monkeypatch.setattr(move_tenant, "post_json", script)
@@ -795,7 +797,7 @@ def test_final_target_probe_that_times_out_is_pending_not_orphaned(clock, monkey
             if not any("10.0.0.2" in u for u in seen):
                 seen.append(url)
                 return 500, {"error": {"code": "RESTORE_FAILED"}}
-            raise move_tenant.NoAnswer("timed out", timed_out=True)
+            raise move_tenant.NoAnswer("timed out")
         return 409, {"error": {"code": "WRONG_OWNER"}}  # source: someone holds it
 
     seen = []
@@ -806,14 +808,14 @@ def test_final_target_probe_that_times_out_is_pending_not_orphaned(clock, monkey
     })
     assert out["outcome"] == move_tenant.ADOPT_PENDING
     assert out["reconcile_more"] is True
-    assert "target did not answer its last adopt in time" in out["detail"]
+    assert "target did not answer its last adopt" in out["detail"]
 
 
 def test_source_adopt_back_that_times_out_is_pending(clock, monkeypatch):
     # The drain got no answer (target never asked) and every adopt-back on the source times
     # out: the source may have re-acquired and be restoring.
     def script(url, body, timeout):
-        raise move_tenant.NoAnswer("timed out", timed_out=True)
+        raise move_tenant.NoAnswer("timed out")
 
     monkeypatch.setattr(move_tenant, "post_json", script)
     out = move_tenant.lambda_handler({
@@ -828,7 +830,7 @@ def test_source_adopt_back_that_times_out_is_pending(clock, monkeypatch):
 def test_reconcile_keeps_a_timed_out_target_pending(clock, monkeypatch):
     def script(url, body, timeout):
         if "10.0.0.2" in url:
-            raise move_tenant.NoAnswer("timed out", timed_out=True)
+            raise move_tenant.NoAnswer("timed out")
         return 409, {"error": {"code": "WRONG_OWNER"}}
 
     monkeypatch.setattr(move_tenant, "post_json", script)
@@ -858,7 +860,7 @@ def test_post_json_marks_a_timeout_but_not_a_refused_connection():
             move_tenant.post_json(
                 f"http://127.0.0.1:{server.server_address[1]}/x", {}, timeout=0.2
             )
-        assert slow.value.timed_out is True
+        assert slow.value.maybe_received is True
     finally:
         release.set()
         server.shutdown()
@@ -866,4 +868,151 @@ def test_post_json_marks_a_timeout_but_not_a_refused_connection():
 
     with pytest.raises(move_tenant.NoAnswer) as refused:
         move_tenant.post_json(f"http://{_closed_port()}/x", {}, timeout=1)
-    assert refused.value.timed_out is False
+    assert refused.value.maybe_received is False
+
+
+# ---- move_tenant: a reset after the request went out is not a "no" either -----------------
+
+
+class DroppingWorker:
+    """Reads each request, then breaks the connection instead of answering.
+
+    `how`: "reset" (RST), "close" (closed with no answer) or "partial" (headers promising a
+    body that never comes). `answers` are sent, in order, before it starts dropping.
+    """
+
+    def __init__(self, how, answers=()):
+        self.how = how
+        self.answers = list(answers)
+        self.calls = 0
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.addr = f"127.0.0.1:{self.sock.getsockname()[1]}"
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    head += chunk
+                length = 0
+                for line in head.split(b"\r\n"):
+                    if line.lower().startswith(b"content-length:"):
+                        length = int(line.split(b":")[1])
+                body = head.split(b"\r\n\r\n", 1)[-1]
+                while len(body) < length:
+                    body += conn.recv(4096)
+                self.calls += 1  # the worker got the whole request
+                if self.answers:
+                    status, out = self.answers.pop(0)
+                    data = json.dumps(out).encode()
+                    conn.sendall(b"HTTP/1.1 %d X\r\nContent-Length: %d\r\n"
+                                 b"Connection: close\r\n\r\n%s" % (status, len(data), data))
+                elif self.how == "reset":
+                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                    struct.pack("ii", 1, 0))
+                elif self.how == "partial":
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+
+    def close(self):
+        self.sock.close()
+
+
+@pytest.fixture
+def dropping():
+    started = []
+
+    def start(how, answers=()):
+        w = DroppingWorker(how, answers)
+        started.append(w)
+        return w
+
+    yield start
+    for w in started:
+        w.close()
+
+
+@pytest.mark.parametrize("how", ["reset", "close", "partial"])
+def test_post_json_marks_a_broken_reply_as_maybe_received(dropping, how):
+    w = dropping(how)
+    with pytest.raises(move_tenant.NoAnswer) as e:
+        move_tenant.post_json(f"http://{w.addr}/tenants/acme-corp/adopt", {}, timeout=2)
+    assert e.value.maybe_received is True
+    assert w.calls == 1
+
+
+def test_refused_adopt_is_still_a_plain_failure():
+    assert move_tenant._adopt(_closed_port(), "acme-corp", EPOCH, 1)[0] == "failed"
+
+
+@pytest.mark.parametrize("how", ["reset", "close", "partial"])
+def test_final_target_probe_reset_mid_response_is_pending(worker, dropping, how):
+    # The first adopt on the target fails cleanly; the final probe reaches the target, which
+    # may then take the lease and start a restore, but the connection breaks before the reply.
+    source = worker({DRAIN: RELEASED, ADOPT: WRONG})
+    target = dropping(how, answers=[(500, {"error": {"code": "RESTORE_FAILED"}})])
+    out = _move(source.addr, target.addr)
+    assert out["outcome"] == move_tenant.ADOPT_PENDING
+    assert out["reconcile_more"] is True
+    assert "target did not answer its last adopt" in out["detail"]
+    assert target.calls == 2
+
+
+def test_final_target_probe_refused_is_still_orphaned(worker):
+    source = worker({DRAIN: RELEASED, ADOPT: WRONG})
+    out = _move(source.addr, _closed_port())
+    assert out["outcome"] == move_tenant.ORPHANED
+
+
+def test_source_adopt_back_reset_mid_response_is_pending(worker, dropping, monkeypatch):
+    # The drain got no answer, so the target is never asked; every adopt-back on the source
+    # reaches it but the connection resets. The source may have re-acquired.
+    source = dropping("reset")
+    real_post = move_tenant.post_json
+
+    def drain_times_out(url, body, timeout):
+        if url.endswith("/drain"):
+            raise move_tenant.NoAnswer("timed out")
+        return real_post(url, body, timeout)
+
+    monkeypatch.setattr(move_tenant, "post_json", drain_times_out)
+    target = worker({ADOPT: _adopted(EPOCH + 1)})
+    out = _move(source.addr, target.addr)
+    assert out["outcome"] == move_tenant.ADOPT_PENDING
+    assert "source did not answer its last adopt" in out["detail"]
+    assert target.calls == []
+
+
+def test_source_adopt_back_refused_is_still_orphaned(worker, monkeypatch):
+    real_post = move_tenant.post_json
+
+    def drain_times_out(url, body, timeout):
+        if url.endswith("/drain"):
+            raise move_tenant.NoAnswer("timed out")
+        return real_post(url, body, timeout)
+
+    monkeypatch.setattr(move_tenant, "post_json", drain_times_out)
+    out = _move(_closed_port(), worker({}).addr)
+    assert out["outcome"] == move_tenant.ORPHANED
+
+
+@pytest.mark.parametrize("who", ["source", "target"])
+def test_reconcile_reset_mid_response_stays_pending(worker, dropping, who):
+    broken = dropping("reset")
+    source = broken if who == "source" else worker({ADOPT: WRONG})
+    target = broken if who == "target" else worker({ADOPT: _adopted(EPOCH + 1)})
+    out = move_tenant.lambda_handler({
+        "tenant_id": "acme-corp", "from_addr": source.addr, "from_task": "t",
+        "from_epoch": EPOCH, "to_addr": target.addr, "outcome": "adopt_pending",
+        "detail": "x", "target_asked": True, "reconcile_attempts": 0,
+    })
+    assert out["outcome"] == move_tenant.ADOPT_PENDING
+    assert out["reconcile_attempts"] == 1
+    assert "no reply" in out["detail"]
