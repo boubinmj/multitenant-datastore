@@ -49,6 +49,14 @@ admin routes answer `501 NOT_IMPLEMENTED`. The tenant API finds the edge through
 output of `EdgeStack` at run time, so the edge must be deployed before the first tenant is
 created.
 
+**Admin console on your own stacks.** The console's API URL, Cognito domain and app client id
+come from the same deployment. After `make edge-deploy`, run `make console-config` once: it
+writes the untracked `console/config.local.json` from the `EdgeStack` outputs `ApiUrl`,
+`HostedUiBaseUrl` and `ConsoleClientId`, and `make console` uses it. To switch stacks for one
+run instead, export all three of `MTDS_API_URL`, `MTDS_COGNITO_DOMAIN` and
+`MTDS_CONSOLE_CLIENT_ID`; setting only some of them is refused. With neither, the console uses
+the shared dev deployment.
+
 SSM parameters the deploys rely on (the script checks them all):
 
 | Parameter | Written by | Read by |
@@ -128,6 +136,8 @@ curl -s -X POST "${API}v1/admin/tenants" -H "Authorization: Bearer $TOKEN" \
 curl -s "${API}v1/admin/tenants/acme-e2e" -H "Authorization: Bearer $TOKEN"     # ACTIVE
 # create a tenant user as in step 3 above, with custom:tenant_id=acme-e2e and group tenant_user, then:
 export MTDS_API_URL=$API MTDS_USERNAME=... MTDS_PASSWORD=...
+export MTDS_CLIENT_ID=$(aws cloudformation describe-stacks --stack-name EdgeStack \
+  --query "Stacks[0].Outputs[?OutputKey=='SdkClientId'].OutputValue" --output text)  # your stack's SDK client
 PYTHONPATH=sdk python -m mtds exec "create table t (x integer)"
 PYTHONPATH=sdk python -m mtds exec "insert into t values (1)"
 PYTHONPATH=sdk python -m mtds query "select x from t"                           # [[1]]
