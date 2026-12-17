@@ -23,6 +23,8 @@ ENV DATA_DIR=/data/tenants LITESTREAM_CONFIG_DIR=/data/litestream
 
 EXPOSE 8080
 # One process only: the per-tenant locks that enforce a single writer are in-memory.
-# uvicorn is PID 1, so it gets ECS's SIGTERM and its shutdown hook stops Litestream
-# (final sync) before releasing leases.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1"]
+# uvicorn is PID 1, so it gets ECS's SIGTERM: it stops listening, gives in-flight requests
+# up to 5 s, then its shutdown hook flushes every tenant (Litestream's final sync, up to
+# 35 s) and only then releases the leases (CL-10). All of it fits in the 60 s stop timeout.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1", \
+     "--timeout-graceful-shutdown", "5"]

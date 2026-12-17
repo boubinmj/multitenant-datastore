@@ -11,6 +11,7 @@ The worker cluster stores each tenant's data in its own SQLite file and runs SQL
 | Query-task guards | Lease + epoch check, ACTIVE check, `mode=rw`, authorizer, timeout/row/size limits | [service/app/main.py](service/app/main.py) |
 | CL-07 | Litestream replication of each owned tenant to `gen-{epoch}`, per-tenant KMS | [service/app/replication.py](service/app/replication.py) |
 | CL-13 | Point-in-time restore command, nightly restore + `integrity_check`, RPO / RTO measurement | [service/app/pitr.py](service/app/pitr.py), [service/app/verify_backups.py](service/app/verify_backups.py), [infra/worker_cluster/backup_verifier.py](infra/worker_cluster/backup_verifier.py), [scripts/rpo_probe.py](scripts/rpo_probe.py) |
+| CL-10 | Graceful hand-off: `POST /tenants/{id}/drain` for moves, and a SIGTERM shutdown that stops accepting, flushes every tenant's WAL to S3 and only then releases its lease | [service/app/main.py](service/app/main.py) (`drain_tenant`, `shutdown`), [service/app/replication.py](service/app/replication.py) (`flush`), [service/tests/test_drain.py](service/tests/test_drain.py) |
 | CL-14 | Per-tenant metrics (latency, errors, DB size, replication lag, lease age), X-Ray traces of router → worker, CloudWatch dashboard | [service/app/metrics.py](service/app/metrics.py), [service/app/tracing.py](service/app/tracing.py), [infra/worker_cluster/tracing.py](infra/worker_cluster/tracing.py), [infra/worker_cluster/dashboard.py](infra/worker_cluster/dashboard.py) |
 
 ### Layout
@@ -78,8 +79,9 @@ The worker copies every tenant it owns to S3 continuously with [Litestream](http
 | Tenant created on this task (`POST /tenants/{id}`) | Writes `/data/litestream/{id}.yml` and starts `litestream replicate -config /data/litestream/{id}.yml` |
 | Lease lost (failed renew, takeover, or found expired by a request) | Sends SIGTERM to that tenant's process **right away** and deletes its config. The process is reaped later; the request isn't held up |
 | Epoch changes | Stops the old process and starts a new one pointed at the new `gen-{epoch}` |
-| Every heartbeat (10 s) | Reconciles: starts processes for held leases that have none (or whose process crashed), stops processes for tenants no longer held, and kills processes that ignored SIGTERM for 35 s |
-| Task shutdown | SIGTERM to every process, then waits for Litestream's final sync (up to 30 s). Only then are leases released. The container's stop timeout is 60 s to allow for this |
+| Every heartbeat (10 s) | Reconciles: starts processes for held leases that have none (or whose process crashed), stops processes for tenants no longer held, and kills processes that ignored SIGTERM for 35 s. A tenant being drained is left alone |
+| Drain (`POST /tenants/{id}/drain`, CL-10) | Refuses the tenant's statements, waits for the running one, then **flushes**: SIGTERM to its process and a wait (up to 35 s) for Litestream's final sync, which counts only if it exits 0. Then releases the lease. See [Drain and shutdown](#drain-and-shutdown-cl-10) |
+| Task shutdown (CL-10) | The same flush for every tenant at once. The heartbeat keeps renewing during it, so no lease can expire before its final sync is in S3. Then leases are released. The container's stop timeout is 60 s to allow for this |
 
 Each per-tenant config file looks like this (JSON, which is valid YAML):
 
@@ -111,7 +113,7 @@ The key is read once, when a tenant's replicator starts. A key change on the ten
 - **Call order.** Write `kms_key_arn` first, then `POST /tenants/{id}`. The worker takes the lease, creates the file, and starts replicating at once. Mark the tenant ACTIVE afterwards.
 - **Where a tenant's backup is.** `s3://<TenantBucketName>/tenants/{id}/gen-{epoch}/`, where `epoch` is the epoch of the lease the owner held. Each epoch gets its own prefix, so a tenant's most recent data is in its highest `gen-*`. Litestream's own layout (LTX files) sits under it; read it with `litestream restore`, not by hand.
 - **Losing a tenant stops its uploads.** When this task loses a lease, it sends SIGTERM to that tenant's Litestream at once. A stale owner can only ever write to its own, older `gen-{epoch}`.
-- **Clean shutdown loses nothing; a crash can lose about 1 s.** On SIGTERM the worker waits for the final sync before releasing leases. If the task is killed outright, writes from the last sync interval are lost, and the leases are only freed when they expire (30 s).
+- **Clean shutdown and drain lose nothing; a crash can lose about 1 s.** On SIGTERM or a drain the worker stops accepting writes and waits for the final sync before releasing leases (CL-10). If the task is killed outright, writes from the last sync interval are lost, and the leases are only freed when they expire (30 s).
 - **Not built yet:** restoring on takeover (a new owner starts empty; see Known limitations), and tagging old generations `generation-state=retired`.
 
 #### Settings
@@ -193,6 +195,7 @@ Segments go over UDP to an X-Ray daemon sidecar in the same task (`127.0.0.1:200
 | `GET` | `/health` | | `{"status": "ok", "task_id": "..."}` |
 | `POST` | `/tenants/{id}` | | Called by the control plane's provision workflow (CP-05). Takes the tenant's lease, creates `{id}.db` in WAL mode and starts replicating it. Doesn't write the tenants row: the tenant can't run SQL until the control plane marks it `ACTIVE`. Returns `201` with `owner_task`, `owner_addr` and `epoch` |
 | `POST` | `/tenants/{id}/execute` | `{"sql": "...", "params": [...] or {...}}` | `{"columns": [...], "rows": [...], "rowcount": n}` |
+| `POST` | `/tenants/{id}/drain` | `{"epoch": e}` | Called by the placement controller's move (CP-07). Stops serving the tenant, flushes it to `gen-{e}` and releases the lease, keeping the epoch. `200 {"tenant_id", "epoch", "released": true}`. Any other answer means this task still owns the tenant |
 
 Errors use the edge format, `{"error": {"code": "WRONG_OWNER", "message": "...", "request_id": "..."}}`. The router passes them through unchanged, except `WRONG_OWNER`, which it retries itself.
 
@@ -204,7 +207,7 @@ Errors use the edge format, `{"error": {"code": "WRONG_OWNER", "message": "...",
    - then with a strongly consistent read of `placement`;
    - and again after the request takes the tenant lock.
 
-   **Heartbeat:** a background thread renews held leases every 10 s, and each lease lasts 30 s. Each renewal is a conditional write on owner + epoch. If it fails, the lease is dropped at once and the tenant gets `409` from then on. If DynamoDB can't be reached, the task keeps the lease while it's still valid and gives it up once it expires. Leases are released on shutdown.
+   **Heartbeat:** a background thread renews held leases every 10 s, and each lease lasts 30 s. Each renewal is a conditional write on owner + epoch. If it fails, the lease is dropped at once and the tenant gets `409` from then on. If DynamoDB can't be reached, the task keeps the lease while it's still valid and gives it up once it expires. Leases are released on shutdown, after the flush (CL-10).
 3. **ACTIVE.** The tenant's status in `tenants` must be `ACTIVE`.
 4. **`mode=rw` open.** SQLite opens the file read-write and never creates it, so a missing file is an error rather than a new, empty database.
 5. **Authorizer.** It denies `ATTACH`/`DETACH`, `load_extension`, and every `PRAGMA` except read-only introspection (`table_info`, `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, `foreign_key_list`). No databases can be attached at all, which also blocks `VACUUM INTO`.
@@ -227,13 +230,39 @@ Errors use the edge format, `{"error": {"code": "WRONG_OWNER", "message": "...",
 | 408 | `STATEMENT_TIMEOUT` | Statement ran longer than the timeout and was rolled back |
 | 409 | `WRONG_OWNER` | This task doesn't hold the tenant's lease at the current epoch. The router should look up the owner again and retry |
 | 409 | `TENANT_EXISTS` | `POST /tenants/{id}` for a tenant this task already has |
+| 409 | `DRAIN_IN_PROGRESS` | `drain` while a drain of the same tenant is running |
+| 503 | `FLUSH_FAILED` | `drain`: the final sync to S3 didn't finish. The lease is kept and the tenant served again |
 | 413 | `DB_SIZE_LIMIT` | The write would make the database larger than `MAX_DB_BYTES` |
 | 503 | `PLACEMENT_UNAVAILABLE` | DynamoDB can't be reached, so ownership can't be confirmed. Safe to retry |
+
+`drain` uses `WRONG_OWNER` when this task doesn't hold the lease at the given epoch (including a repeated drain), and `PLACEMENT_UNAVAILABLE` when it couldn't confirm or release the lease.
 
 Other rules:
 
 - **One statement per request.** Each request commits on its own (autocommit).
 - **Single writer per tenant.** An in-memory lock per tenant means only one statement touches a file at a time. This only works with exactly one server process. The Dockerfile runs `uvicorn --workers 1`, and the service never runs two tasks at once. Don't change either without replacing the locks.
+
+### Drain and shutdown (CL-10)
+
+A task gives tenants up on purpose in two cases: a **move** (the controller calls `drain` on one tenant) and a **shutdown** (ECS sends SIGTERM, for a deploy, scale-in or `StopTask`). Both follow the same steps:
+
+1. **Stop accepting.** New statements for the tenant get `409 WRONG_OWNER`, so the router looks up the owner again. On SIGTERM, uvicorn also stops listening and gives in-flight requests up to 5 s (`--timeout-graceful-shutdown`).
+2. **Wait for the running statement.** The flush starts only once the tenant lock is free, so no write can commit after the final sync.
+3. **Flush.** Litestream gets SIGTERM, uploads the rest of the WAL to `gen-{epoch}` and exits. The worker waits up to 35 s and counts the flush only if Litestream exits 0. A crashed replicator is restarted first, so it uploads what it missed. The heartbeat keeps renewing the lease the whole time, so another task can't take the tenant (and restore without the last writes) before the sync is done.
+4. **Release** the lease. The epoch stays, so the next owner acquires `e+1` and restores from `gen-{e}`.
+
+If the flush or the release fails, the two cases differ:
+
+| | Drain | Shutdown |
+|---|---|---|
+| Flush fails | `503 FLUSH_FAILED`: the lease is kept, replication restarts, and the tenant is served again. The controller rolls the move back | Released anyway, logged at ERROR (`final sync failed`). The local file goes with the task, so keeping the lease would only delay the takeover |
+| Release fails | `503 PLACEMENT_UNAVAILABLE`, same as above: still the owner | Logged; the lease expires on its own within 30 s |
+
+A drained task keeps the tenant's local file, so a rollback to it (`adopt`, CL-06) can reuse it. The next `POST /tenants/{id}` on that task replaces it.
+
+**Time budget on SIGTERM** (stop timeout 60 s): up to 5 s for in-flight requests, up to 6 s for a statement still running, and up to 35 s for the flush.
+
+**How it's tested.** [tests/test_drain.py](service/tests/test_drain.py) runs real replicator processes, using a fake Litestream ([tests/fake_litestream.py](service/tests/fake_litestream.py)) that uploads only at startup and on SIGTERM. Writer threads insert rows through the API while a drain or a shutdown happens. Afterwards the uploaded copy must contain exactly the acknowledged rows, and every write after the drain must have been refused with `WRONG_OWNER`. A control test kills the replicator instead, and shows that the same setup does lose writes.
 
 ### Setup
 
@@ -343,7 +372,7 @@ cdk destroy
 
 - **Reassignment is manual.** `POST /tenants/{id}` restores the newest backup, but nothing calls it automatically when a task is replaced until the placement controller (CP-07) exists. After a deploy or crash, tenants are unavailable (`503 TENANT_UNAVAILABLE`) until they're reassigned.
 - **Replication doesn't run locally.** `docker compose` sets no bucket, so replication is off.
-- **Litestream's behavior on SIGTERM isn't fully confirmed.** Its docs say it does a final sync on "a shutdown signal" without naming which signals. Check the logs on the first real shutdown.
+- **Litestream's behavior on SIGTERM isn't fully confirmed.** Its docs say it does a final sync on "a shutdown signal" without naming which signals. A flush counts only if Litestream exits 0, so a drain fails safe (`FLUSH_FAILED`) if it doesn't. Check the logs (`flushed <tenant> to S3`) on the first real drain or shutdown. The test uses a fake Litestream, so it doesn't check this.
 - **No direct access from outside the VPC.** Clients go through the edge API, its VPC link and the router's internal ALB.
 - **One task, one AZ.** No high availability, and there's an outage during each deploy.
 - **No authentication on the API.** Anything inside the VPC can call it.

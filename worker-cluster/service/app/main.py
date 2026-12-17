@@ -24,6 +24,15 @@ Leases: this process remembers the leases it holds, and a background thread rene
 The lease protocol is in placement.py. Each lease also records this task's address, so the
 router (router.py) can find the owner.
 
+Giving tenants up on purpose (CL-10): a move (POST /tenants/{id}/drain) or SIGTERM. Both
+1. stop accepting statements (they get 409 WRONG_OWNER, which the router retries),
+2. wait for the running statement (the tenant lock),
+3. flush: Litestream's final sync of the WAL to gen-{epoch}, while the heartbeat keeps
+   renewing the lease so nobody can take the tenant before the sync is in S3,
+4. release the lease.
+A drain whose flush fails keeps the tenant and serves it again. A shutdown releases anyway,
+because the task's disk goes with it.
+
 Errors use the edge format {"error": {code, message, request_id}} (errors.py), because the
 router passes them through to clients unchanged. The router retries WRONG_OWNER itself.
 """
@@ -100,6 +109,12 @@ _last_write: dict[str, float] = {}
 # (local docker compose, tests).
 _replicator: Replicator | None = None
 
+# Tenants being drained right now (under _leases_guard). Their statements are refused, and
+# the heartbeat renews their leases but leaves their replication to the drain.
+_draining: set[str] = set()
+# Set once shutdown starts: every statement is refused from then on.
+_shutting_down = threading.Event()
+
 
 def _held_lease(tenant_id: str) -> Lease | None:
     with _leases_guard:
@@ -111,14 +126,33 @@ def _store_lease(lease: Lease) -> None:
         _leases[lease.tenant_id] = lease
 
 
-def _drop_lease(lease: Lease) -> None:
+def _store_renewed(renewed: Lease) -> None:
+    """Store a renewal only if we still hold that epoch. A renew that was in flight while
+    the lease was dropped or released must not bring it back."""
     with _leases_guard:
-        dropped = _leases.get(lease.tenant_id) == lease
+        current = _leases.get(renewed.tenant_id)
+        if current is not None and current.epoch == renewed.epoch:
+            _leases[renewed.tenant_id] = renewed
+
+
+def _drop_lease(lease: Lease) -> None:
+    # By epoch, not the whole lease: the heartbeat may have stored a renewed copy of it.
+    with _leases_guard:
+        current = _leases.get(lease.tenant_id)
+        dropped = current is not None and current.epoch == lease.epoch
         if dropped:
             del _leases[lease.tenant_id]
     # Not the owner any more: stop writing to S3 right away.
     if dropped and _replicator is not None:
         _replicator.stop(lease.tenant_id)
+
+
+def _accepting(tenant_id: str) -> bool:
+    """False while the tenant is being drained or the task is shutting down."""
+    if _shutting_down.is_set():
+        return False
+    with _leases_guard:
+        return tenant_id not in _draining
 
 
 def _locally_valid(lease: Lease, placement: PlacementClient) -> bool:
@@ -134,6 +168,7 @@ def _still_held(tenant_id: str, lease: Lease, placement: PlacementClient) -> boo
         current is not None
         and current.epoch == lease.epoch
         and _locally_valid(current, placement)
+        and _accepting(tenant_id)
     )
 
 
@@ -158,13 +193,15 @@ def renew_all(placement: PlacementClient) -> None:
                 log.warning("lease on %s expired while renewals failed", lease.tenant_id)
                 _drop_lease(lease)
         else:
-            _store_lease(renewed)
+            _store_renewed(renewed)
 
-    if _replicator is not None:
+    # During shutdown the flush owns every process; don't restart what it just stopped.
+    if _replicator is not None and not _shutting_down.is_set():
         # Restart crashed replicators, stop ones for tenants no longer held.
         with _leases_guard:
             held_now = dict(_leases)
-        _replicator.reconcile(held_now)
+            draining = frozenset(_draining)
+        _replicator.reconcile(held_now, frozen=draining)
 
 
 def emit_tenant_metrics(placement: PlacementClient) -> None:
@@ -232,22 +269,72 @@ async def lifespan(_app: FastAPI):
         target=_heartbeat, args=(placement, stop), name="lease-heartbeat", daemon=True
     )
     thread.start()
+    def stop_heartbeat() -> None:
+        stop.set()
+        thread.join(timeout=5)
+
     try:
         yield
     finally:
-        stop.set()
-        thread.join(timeout=5)
-        # Final sync of every tenant to S3 while we still own them, then release.
-        if _replicator is not None:
-            _replicator.stop_all()
-        # The files die with this task, so let another task take over right away.
-        with _leases_guard:
-            held = list(_leases.values())
-        for lease in held:
-            try:
-                placement.release(lease)
-            except Exception:
-                log.exception("releasing lease on %s failed", lease.tenant_id)
+        # uvicorn has stopped listening and finished (or, past --timeout-graceful-shutdown,
+        # abandoned) in-flight requests by now.
+        shutdown(placement, stop_heartbeat)
+
+
+def _flush(leases: list[Lease]) -> dict[str, bool]:
+    if _replicator is None:
+        return {lease.tenant_id: True for lease in leases}  # nothing replicates: nothing to flush
+    return _replicator.flush(leases)
+
+
+def _wait_for_statement(tenant_id: str) -> None:
+    """Wait for a statement already running on the tenant. Call after refusing new ones:
+    any statement that takes the lock later re-checks _accepting() and gives up."""
+    lock = _lock_for(tenant_id)
+    if lock.acquire(timeout=STATEMENT_TIMEOUT_SECONDS + 1):
+        lock.release()
+    else:
+        log.error("a statement on %s is still running; flushing without waiting", tenant_id)
+
+
+def shutdown(placement: PlacementClient, stop_heartbeat=lambda: None) -> dict[str, bool]:
+    """SIGTERM path (CL-10): stop accepting, final sync of every tenant, then release.
+
+    The heartbeat keeps renewing during the flush, so no lease can expire before its final
+    sync is in S3. It is stopped before the releases. A tenant whose flush failed is released
+    anyway (logged at ERROR): the local file dies with the task, so holding the lease would
+    only delay the takeover. Returns {tenant_id: flushed}.
+    """
+    _shutting_down.set()
+    with _leases_guard:
+        tenant_ids = list(_leases)
+    for tenant_id in tenant_ids:
+        _wait_for_statement(tenant_id)
+
+    with _leases_guard:
+        held = list(_leases.values())
+    flushed = _flush(held)
+    stop_heartbeat()
+
+    for lease in held:
+        current = _held_lease(lease.tenant_id)
+        if current is None or current.epoch != lease.epoch:
+            continue  # lost during the flush; someone else owns it now
+        if not flushed.get(lease.tenant_id):
+            log.error(
+                "releasing %s although its final sync failed: writes after its last "
+                "successful sync are lost", lease.tenant_id
+            )
+        try:
+            placement.release(current)
+        except Exception:
+            log.exception("releasing lease on %s failed; it expires on its own", lease.tenant_id)
+        _drop_lease(current)
+
+    if _replicator is not None:
+        _replicator.stop_all()  # reap processes for leases lost earlier
+    log.info("shutdown: released %d tenants (%d flushed)", len(held), sum(flushed.values()))
+    return flushed
 
 
 app = FastAPI(title="worker", lifespan=lifespan)
@@ -328,6 +415,10 @@ def _guard(
     tenant_id: str, placement: PlacementClient, catalog: TenantCatalog
 ) -> tuple[Path, Lease]:
     path = _db_path(tenant_id)
+
+    # Draining or shutting down: we're giving the tenant up, so the router should look again.
+    if not _accepting(tenant_id):
+        raise _wrong_owner()
 
     # Local check first: an expired lease is refused even if DynamoDB is unreachable.
     lease = _held_lease(tenant_id)
@@ -453,6 +544,84 @@ def assign_tenant(
         "epoch": lease.epoch,
         "restored_from": restored_from,
     }
+
+
+class DrainRequest(BaseModel):
+    epoch: int
+
+
+@app.post("/tenants/{tenant_id}/drain")
+def drain_tenant(
+    tenant_id: str,
+    body: DrainRequest,
+    placement: PlacementClient = Depends(get_placement_client),
+) -> dict:
+    """Give the tenant up for a move (CP-07 rebalance), fenced by the epoch the controller read.
+
+    1. Not holding the lease at body.epoch: 409 WRONG_OWNER.
+    2. Refuse new statements (409 WRONG_OWNER: the router retries the new owner).
+    3. Take the tenant lock, so a running statement finishes first.
+    4. Final WAL sync to gen-{epoch}: stop Litestream and wait for its shutdown sync.
+    5. Release the lease; the epoch stays.
+    6. 200 {"tenant_id", "epoch", "released": true}.
+
+    Release is the last step, so any other answer means this task still owns the tenant: a
+    failed flush (503 FLUSH_FAILED) or release (503 PLACEMENT_UNAVAILABLE) restarts
+    replication and serves the tenant again. The local file is kept, so a rollback to this
+    task (adopt, CL-06) can reuse it.
+    """
+    _db_path(tenant_id)  # validates the ID
+    lease = _held_lease(tenant_id)
+    if lease is None or lease.epoch != body.epoch or not _locally_valid(lease, placement):
+        raise _wrong_owner()
+    with _leases_guard:
+        if tenant_id in _draining:
+            raise _error(409, "DRAIN_IN_PROGRESS", "the tenant is already being drained")
+        _draining.add(tenant_id)
+    try:
+        with _lock_for(tenant_id):
+            lease = _held_lease(tenant_id)  # the heartbeat may have renewed it meanwhile
+            if lease is None or lease.epoch != body.epoch or not _locally_valid(lease, placement):
+                raise _wrong_owner()
+            try:
+                holds = placement.holds(lease)
+            except Exception:
+                log.exception("placement lookup failed draining %s", tenant_id)
+                raise _error(503, "PLACEMENT_UNAVAILABLE", "cannot verify tenant ownership") from None
+            if not holds:
+                _drop_lease(lease)
+                raise _wrong_owner()
+
+            if not _flush([lease]).get(tenant_id):
+                raise _error(
+                    503, "FLUSH_FAILED",
+                    "the final sync to S3 did not finish; this task still owns the tenant",
+                )
+            try:
+                placement.release(lease)
+            except LeaseLost:
+                _drop_lease(lease)
+                raise _wrong_owner() from None
+            except Exception:
+                log.exception("releasing %s failed after its flush", tenant_id)
+                raise _error(
+                    503, "PLACEMENT_UNAVAILABLE",
+                    "could not release the lease; this task still owns the tenant",
+                ) from None
+            _drop_lease(lease)
+            log.info("drained %s at epoch %s", tenant_id, lease.epoch)
+    finally:
+        with _leases_guard:
+            _draining.discard(tenant_id)
+        # Still the owner (the drain failed after its flush stopped Litestream): replicate
+        # again now rather than at the next heartbeat.
+        still = _held_lease(tenant_id)
+        if still is not None and _replicator is not None:
+            try:
+                _replicator.start(still)
+            except Exception:
+                log.exception("restarting replication for %s failed; heartbeat retries", tenant_id)
+    return {"tenant_id": tenant_id, "epoch": body.epoch, "released": True}
 
 
 @app.post("/tenants/{tenant_id}/execute")
