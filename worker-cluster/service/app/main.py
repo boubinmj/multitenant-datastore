@@ -33,6 +33,12 @@ Giving tenants up on purpose (CL-10): a move (POST /tenants/{id}/drain) or SIGTE
 A drain whose flush fails keeps the tenant and serves it again. A shutdown releases anyway,
 because the task's disk goes with it.
 
+Adopt (CL-06, POST /tenants/{id}/adopt): the placement controller's failover and rebalance
+hand a tenant to this task at the epoch it read. Acquire only at that epoch (one conditional
+write), restore gen-{epoch} (or the newest earlier generation with a full copy), replicate to
+gen-{epoch+1}, and serve only once that generation's first full copy is in S3. While that runs
+the tenant is "restoring": statements get 409 WRONG_OWNER and a repeat adopt gets 503.
+
 Migrations (CL-11, migrations.py): every task long-polls mtdb-dev-migrations-q. A job for a
 tenant this task holds runs here; any other job is forwarded to the owner's
 POST /tenants/{id}/migrate, and the message is deleted only once the job is done for good.
@@ -59,10 +65,11 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app import metrics, tracing
-from app.errors import api_error, install_error_handlers
+from app.errors import api_error, install_error_handlers, request_id
 from app.migrations import (
     ABANDONED,
     APPLIED,
@@ -78,6 +85,7 @@ from app.migrations import (
     apply_migration,
 )
 from app.placement import (
+    EpochMismatch,
     Lease,
     LeaseConflict,
     LeaseLost,
@@ -144,6 +152,10 @@ _callbacks: Callbacks | None = None
 # Tenants being drained right now (under _leases_guard). Their statements are refused, and
 # the heartbeat renews their leases but leaves their replication to the drain.
 _draining: set[str] = set()
+# Tenants an adopt is restoring right now (under _leases_guard): the lease is held but the
+# tenant isn't served yet. Like _draining, the heartbeat renews them but leaves replication
+# to the adopt.
+_restoring: set[str] = set()
 # Set once shutdown starts: every statement is refused from then on.
 _shutting_down = threading.Event()
 
@@ -180,11 +192,11 @@ def _drop_lease(lease: Lease) -> None:
 
 
 def _accepting(tenant_id: str) -> bool:
-    """False while the tenant is being drained or the task is shutting down."""
+    """False while the tenant is being drained or restored, or the task is shutting down."""
     if _shutting_down.is_set():
         return False
     with _leases_guard:
-        return tenant_id not in _draining
+        return tenant_id not in _draining and tenant_id not in _restoring
 
 
 def _locally_valid(lease: Lease, placement: PlacementClient) -> bool:
@@ -232,8 +244,8 @@ def renew_all(placement: PlacementClient) -> None:
         # Restart crashed replicators, stop ones for tenants no longer held.
         with _leases_guard:
             held_now = dict(_leases)
-            draining = frozenset(_draining)
-        _replicator.reconcile(held_now, frozen=draining)
+            frozen = frozenset(_draining | _restoring)
+        _replicator.reconcile(held_now, frozen=frozen)
 
 
 def emit_tenant_metrics(placement: PlacementClient) -> None:
@@ -673,14 +685,16 @@ def drain_tenant(
 
     Release is the last step, so any other answer means this task still owns the tenant: a
     failed flush (503 FLUSH_FAILED) or release (503 PLACEMENT_UNAVAILABLE) restarts
-    replication and serves the tenant again. The local file is kept, so a rollback to this
-    task (adopt, CL-06) can reuse it.
+    replication and serves the tenant again. The local file is kept; an adopt back onto this
+    task (a rollback) restores from S3 anyway, which after a drain is just as complete.
     """
     _db_path(tenant_id)  # validates the ID
     lease = _held_lease(tenant_id)
     if lease is None or lease.epoch != body.epoch or not _locally_valid(lease, placement):
         raise _wrong_owner()
     with _leases_guard:
+        if tenant_id in _restoring:
+            raise _error(409, "TENANT_RESTORING", "the tenant is still being restored here")
         if tenant_id in _draining:
             raise _error(409, "DRAIN_IN_PROGRESS", "the tenant is already being drained")
         _draining.add(tenant_id)
@@ -728,6 +742,164 @@ def drain_tenant(
             except Exception:
                 log.exception("restarting replication for %s failed; heartbeat retries", tenant_id)
     return {"tenant_id": tenant_id, "epoch": body.epoch, "released": True}
+
+
+# ---- adopt (CL-06) ----------------------------------------------------------------------
+
+# How long an adopt waits for its new generation's first full copy in S3 before giving up.
+ADOPT_FULL_COPY_TIMEOUT_SECONDS = float(os.environ.get("ADOPT_FULL_COPY_TIMEOUT_SECONDS", "60"))
+
+
+class AdoptRequest(BaseModel):
+    from_epoch: int
+    check_only: bool = False
+
+
+def _lease_body(lease: Lease, **extra) -> dict:
+    return {
+        "tenant_id": lease.tenant_id,
+        "epoch": lease.epoch,
+        "owner_task": lease.owner_task,
+        "owner_addr": lease.owner_addr,
+        **extra,
+    }
+
+
+def _adopt_failed(message: str) -> HTTPException:
+    # 500, never 503: the controller reads any 503 as "still restoring, holds the lease"
+    # (move_tenant._adopt) and would wait for it, instead of rolling back or moving on.
+    return _error(500, "ADOPT_FAILED", message)
+
+
+def _check_adopted(tenant_id: str, placement: PlacementClient) -> dict:
+    """check_only: report on a lease this task already holds; never acquire, restore or
+    release. 200 serving, 503 still restoring, 409 WRONG_OWNER without a live lease."""
+    lease = _held_lease(tenant_id)
+    if lease is None or not _locally_valid(lease, placement):
+        raise _wrong_owner()
+    with _leases_guard:
+        restoring = tenant_id in _restoring
+    if restoring:
+        raise _error(503, "TENANT_RESTORING", "the tenant is still being restored here")
+    try:
+        holds = placement.holds(lease)
+    except Exception:
+        log.exception("placement lookup failed checking %s", tenant_id)
+        raise _adopt_failed("cannot verify tenant ownership") from None
+    if not holds:
+        _drop_lease(lease)
+        raise _wrong_owner()
+    if not _db_path(tenant_id).exists():
+        raise _adopt_failed("this task holds the lease but has no file for the tenant")
+    return _lease_body(lease)
+
+
+@app.post("/tenants/{tenant_id}/adopt", response_model=None)
+def adopt_tenant(
+    tenant_id: str,
+    body: AdoptRequest,
+    request: Request,
+    placement: PlacementClient = Depends(get_placement_client),
+) -> dict | JSONResponse:
+    """Take the tenant over at body.from_epoch (CP-07 rebalance, CP-08 failover).
+
+    1. Already holding a live lease and serving: 200 with that lease (idempotent; the
+       controller's rollback relies on it). Restoring it right now: 503.
+    2. Acquire only if the epoch is still from_epoch (epoch becomes from_epoch + 1). A live
+       lease elsewhere: 409 WRONG_OWNER. Free at another epoch: 409 EPOCH_MISMATCH with the
+       current epoch at the top level of the body, as the controller reads it.
+    3. Restore gen-{from_epoch}, or the newest earlier generation with a full copy. No backup
+       at all: start empty. Generations but none restorable: fail.
+    4. Replicate to gen-{from_epoch + 1} and serve only once its first full copy is in S3.
+    5. 200 {"tenant_id", "epoch", "owner_task", "owner_addr", "restored_from"}.
+
+    Any failure after the acquire releases the lease and answers 500 ADOPT_FAILED, so the
+    controller rolls back or tries the next task. A call that outlives the controller's
+    timeout keeps running and still ends with the tenant served or released.
+
+    check_only: see _check_adopted.
+    """
+    path = _db_path(tenant_id)
+    if body.check_only:
+        return _check_adopted(tenant_id, placement)
+
+    with _leases_guard:
+        if tenant_id in _restoring:
+            raise _error(503, "TENANT_RESTORING", "the tenant is still being restored here")
+        _restoring.add(tenant_id)
+    try:
+        with _lock_for(tenant_id):
+            held = _held_lease(tenant_id)
+            if held is not None and _locally_valid(held, placement):
+                try:
+                    holds = placement.holds(held)
+                except Exception:
+                    log.exception("placement lookup failed adopting %s", tenant_id)
+                    raise _adopt_failed("cannot verify tenant ownership") from None
+                if holds and path.exists():
+                    return _lease_body(held, restored_from=None)
+                # Held but unusable (no file), or no longer ours: start over below.
+                if holds:
+                    _give_up(held, placement)
+                else:
+                    _drop_lease(held)
+            elif held is not None:
+                _drop_lease(held)
+
+            try:
+                lease = placement.acquire_at(
+                    tenant_id, TASK_ID, body.from_epoch, LEASE_SECONDS, owner_addr=WORKER_ADDR
+                )
+            except LeaseConflict:
+                raise _wrong_owner() from None
+            except EpochMismatch as exc:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": {
+                            "code": "EPOCH_MISMATCH",
+                            "message": f"the tenant is at epoch {exc.current}, not {body.from_epoch}",
+                            "request_id": request_id(request),
+                        },
+                        "epoch": exc.current,
+                    },
+                )
+            except Exception:
+                log.exception("acquiring %s at epoch %s failed", tenant_id, body.from_epoch)
+                raise _adopt_failed("cannot reach the placement table") from None
+
+            # Before storing the lease, so nothing can replicate a stale file.
+            _remove_db_files(path)
+            _store_lease(lease)
+            _acquired_at[tenant_id] = time.time()
+            _last_write.pop(tenant_id, None)
+            log.info("adopting %s at epoch %s (from %s)", tenant_id, lease.epoch, body.from_epoch)
+
+            try:
+                restored_from = None
+                if _replicator is not None:
+                    restored_from = _replicator.restore_for_adopt(tenant_id, body.from_epoch, path)
+                if restored_from is None:
+                    _create_empty(path)
+                if _replicator is not None:
+                    _replicator.start(lease)
+                    if not _replicator.wait_for_full_copy(
+                        tenant_id, lease.epoch, ADOPT_FULL_COPY_TIMEOUT_SECONDS
+                    ):
+                        raise RuntimeError(
+                            f"no full copy in gen-{lease.epoch} after "
+                            f"{ADOPT_FULL_COPY_TIMEOUT_SECONDS}s"
+                        )
+            except Exception as exc:
+                log.exception("adopting %s at epoch %s failed", tenant_id, lease.epoch)
+                _give_up(lease, placement)  # stops replication too
+                raise _adopt_failed(f"adopt failed: {exc}") from None
+            log.info("adopted %s at epoch %s (restored from %s)", tenant_id, lease.epoch,
+                     f"gen-{restored_from}" if restored_from is not None else "nothing: empty")
+            return _lease_body(lease, restored_from=restored_from)
+    finally:
+        with _leases_guard:
+            _restoring.discard(tenant_id)
 
 
 # ---- migrations (CL-11) ---------------------------------------------------------------

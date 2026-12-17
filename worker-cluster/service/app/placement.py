@@ -84,6 +84,16 @@ class LeaseLost(Exception):
     """The caller no longer owns the tenant: the owner or epoch changed, or the lease expired."""
 
 
+class EpochMismatch(Exception):
+    """acquire_at(): the lease is free, but at another epoch than the caller expected.
+    `current` is the stored epoch (0 if the tenant has none)."""
+
+    def __init__(self, tenant_id: str, current: int) -> None:
+        super().__init__(f"{tenant_id} is at epoch {current}")
+        self.tenant_id = tenant_id
+        self.current = current
+
+
 def _is_conditional_failure(exc: ClientError) -> bool:
     return exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
 
@@ -169,6 +179,67 @@ class PlacementClient:
             if _is_conditional_failure(exc):
                 raise LeaseConflict(tenant_id) from exc
             raise
+        return self._lease_from_item(tenant_id, resp["Attributes"])
+
+    def acquire_at(
+        self,
+        tenant_id: str,
+        owner_task: str,
+        from_epoch: int,
+        lease_seconds: float = DEFAULT_LEASE_SECONDS,
+        owner_addr: str | None = None,
+    ) -> Lease:
+        """acquire(), but only while the stored epoch is still `from_epoch` (CL-06 adopt).
+
+        One conditional write: (free OR expired) AND epoch = from_epoch, then epoch + 1. Never
+        acquire on a free lease alone: if another task acquired and released after the caller
+        read `from_epoch`, restoring gen-{from_epoch} would drop everything written since.
+
+        Raises LeaseConflict if another task holds a live lease, EpochMismatch if the lease is
+        free at another epoch (or the tenant has no placement item).
+        """
+        now = self._now_ms()
+        values = {
+            ":me": {"S": owner_task},
+            ":until": {"N": str(now + int(lease_seconds * 1000))},
+            ":one": {"N": "1"},
+            ":now": {"N": str(now)},
+            ":from": {"N": str(from_epoch)},
+        }
+        if owner_addr:
+            update = "SET #owner = :me, #lease = :until, #addr = :addr ADD #epoch :one"
+            values[":addr"] = {"S": owner_addr}
+        else:
+            update = "SET #owner = :me, #lease = :until REMOVE #addr ADD #epoch :one"
+        try:
+            resp = self._ddb.update_item(
+                TableName=self.config.table_name,
+                Key=self._key(tenant_id),
+                UpdateExpression=update,
+                ConditionExpression=(
+                    "(attribute_not_exists(#owner) OR #lease < :now) AND #epoch = :from"
+                ),
+                ExpressionAttributeNames=self._names_with_addr,
+                ExpressionAttributeValues=values,
+                ReturnValues="ALL_NEW",
+                # The item as it was, so a failure needs no second read to say why.
+                ReturnValuesOnConditionCheckFailure="ALL_OLD",
+            )
+        except ClientError as exc:
+            if not _is_conditional_failure(exc):
+                raise
+            old = exc.response.get("Item")
+            if old is None:  # not every DynamoDB implementation returns it: read instead
+                old = self._ddb.get_item(
+                    TableName=self.config.table_name, Key=self._key(tenant_id), ConsistentRead=True
+                ).get("Item") or {}
+            c = self.config
+            owner = old.get(c.owner_attr)
+            lease_until = int(old[c.lease_attr]["N"]) if c.lease_attr in old else 0
+            if owner and lease_until >= now:
+                raise LeaseConflict(tenant_id) from exc
+            current = int(old[c.epoch_attr]["N"]) if c.epoch_attr in old else 0
+            raise EpochMismatch(tenant_id, current) from exc
         return self._lease_from_item(tenant_id, resp["Attributes"])
 
     def renew(

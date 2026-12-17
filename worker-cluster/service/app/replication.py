@@ -96,6 +96,27 @@ def list_generations(s3: Any, bucket: str, tenant_id: str) -> list[int]:
     return sorted(found)
 
 
+# Litestream v0.5 S3 layout (s3/replica_client.go, superfly/ltx): every file of a generation
+# is {gen path}/{level:04x}/{minTXID:016x}-{maxTXID:016x}.ltx; level 9 holds snapshots. A file
+# with minTXID 1 holds every page of the database: the first upload of a database and every
+# snapshot start at TXID 1 (ltx Header.IsSnapshot is MinTXID == 1). Restore plans start from
+# such a file, so a generation with one is restorable on its own.
+FULL_COPY_FILE = re.compile(r"[0-9a-f]{4}/0{15}1-[0-9a-f]{16}\.ltx")
+
+
+def has_full_copy(s3: Any, bucket: str, tenant_id: str, generation: int) -> bool:
+    """True if the generation has a file starting at TXID 1, i.e. it can be restored without
+    any other generation (CL-06 "has a snapshot"). Listing order puts level 0000 first, so the
+    first page usually answers."""
+    prefix = f"{replica_path(tenant_id, generation)}/"
+    pages = s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
+    for page in pages:
+        for obj in page.get("Contents", []):
+            if FULL_COPY_FILE.fullmatch(obj["Key"][len(prefix):]):
+                return True
+    return False
+
+
 def generation_span(s3: Any, bucket: str, tenant_id: str, generation: int) -> tuple[Any, Any]:
     """(first, last) LastModified of a generation's objects: roughly when it started being
     written and when it was last uploaded to."""
@@ -303,6 +324,66 @@ class Replicator:
             run=self._run,
         )
         return generation
+
+    # ---- adopt (CL-06) ----------------------------------------------------------
+
+    def restorable_generation(self, tenant_id: str, from_epoch: int) -> int | None:
+        """For an adopt at `from_epoch`: gen-{from_epoch} if it has a full copy, else the
+        newest earlier generation that has one. A generation without one was never served
+        (its owner serves only after its first full copy is uploaded), so skipping it loses
+        nothing.
+
+        None if the tenant has no backup at all (it never replicated: start empty). Raises
+        RestoreFailed if generations exist but none can be restored: never start empty then.
+        """
+        generations = [
+            g for g in list_generations(self._s3, self.config.bucket, tenant_id) if g <= from_epoch
+        ]
+        for generation in sorted(generations, reverse=True):
+            if has_full_copy(self._s3, self.config.bucket, tenant_id, generation):
+                return generation
+        if generations:
+            raise RestoreFailed(
+                f"{tenant_id} has generations {generations} up to gen-{from_epoch}, "
+                "but none with a full copy to restore from"
+            )
+        return None
+
+    def restore_for_adopt(self, tenant_id: str, from_epoch: int, dest: Path) -> int | None:
+        """Restore restorable_generation() into `dest`. Returns the generation, or None when
+        there is no backup (nothing written). Raises RestoreFailed."""
+        generation = self.restorable_generation(tenant_id, from_epoch)
+        if generation is None:
+            return None
+        restore_generation(
+            tenant_id=tenant_id,
+            generation=generation,
+            dest=dest,
+            bucket=self.config.bucket,
+            region=self.config.region,
+            config_dir=self.config.config_dir,
+            binary=self.config.binary,
+            run=self._run,
+        )
+        return generation
+
+    def wait_for_full_copy(
+        self,
+        tenant_id: str,
+        generation: int,
+        timeout: float,
+        interval: float = 0.5,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> bool:
+        """Poll S3 until the generation has a full copy (Litestream uploads one at startup, on
+        its first sync and with its startup snapshot). False after `timeout` seconds."""
+        deadline = time.monotonic() + timeout
+        while True:
+            if has_full_copy(self._s3, self.config.bucket, tenant_id, generation):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            sleep(interval)
 
     def replication_lag(
         self, lease: Lease, last_write: float | None, now: float | None = None

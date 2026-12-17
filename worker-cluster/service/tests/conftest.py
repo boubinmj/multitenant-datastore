@@ -77,6 +77,7 @@ def client(tmp_path, monkeypatch, placement, catalog):
     monkeypatch.setattr(main, "_leases", {})
     monkeypatch.setattr(main, "_locks", {})
     monkeypatch.setattr(main, "_draining", set())
+    monkeypatch.setattr(main, "_restoring", set())
     monkeypatch.setattr(main, "_shutting_down", threading.Event())
     monkeypatch.setattr(main, "_replicator", None)
     main.app.dependency_overrides[get_placement_client] = lambda: placement
