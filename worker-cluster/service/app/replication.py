@@ -7,9 +7,11 @@ so each tenant gets its own config file and process.
 
 Desired state = the leases this task holds. The worker calls:
     start(lease)   after the tenant's file exists and this task owns it
-    stop(tenant)   the moment the lease is lost or released (SIGTERM, no waiting)
+    stop(tenant)   the moment the lease is lost (SIGTERM, no waiting)
+    flush(leases)  before giving tenants up on purpose (drain, shutdown): SIGTERM and wait
+                   for Litestream's final sync; reports per tenant whether it succeeded
     reconcile()    every heartbeat: restart crashed processes, reap stopped ones
-    stop_all()     on shutdown: SIGTERM all and wait, so Litestream does its final sync
+    stop_all()     on shutdown, after flush: SIGTERM and reap anything left
 
 KMS key for a tenant, first match wins:
     1. the tenant's own key from the tenants table (kms_key_for callback)
@@ -362,17 +364,25 @@ class Replicator:
             self._stopping.append(_Stopping(running.proc))
         running.config_path.unlink(missing_ok=True)
 
-    def reconcile(self, leases: dict[str, Lease]) -> None:
+    def reconcile(self, leases: dict[str, Lease], frozen: frozenset[str] = frozenset()) -> None:
         """Make running processes match `leases`: start missing or crashed ones, stop extras,
-        and reap (or kill, past the deadline) processes that were told to stop."""
+        and reap (or kill, past the deadline) processes that were told to stop.
+
+        Tenants in `frozen` (being flushed by a drain) are left alone: not started, not
+        stopped. The drain owns their process until it finishes."""
         with self._guard:
-            extra = [t for t in self._running if t not in leases]
-            crashed = [t for t, r in self._running.items() if r.proc.poll() is not None]
+            extra = [t for t in self._running if t not in leases and t not in frozen]
+            crashed = [
+                t for t, r in self._running.items()
+                if r.proc.poll() is not None and t not in frozen
+            ]
         for tenant_id in extra:
             self.stop(tenant_id)
         for tenant_id in crashed:
             log.warning("litestream for %s exited; restarting", tenant_id)
         for lease in leases.values():
+            if lease.tenant_id in frozen:
+                continue
             try:
                 self.start(lease)
             except Exception:
@@ -392,6 +402,60 @@ class Replicator:
                     continue
                 still.append(s)
             self._stopping = still
+
+    def flush(self, leases: list[Lease], timeout: float = STOP_TIMEOUT_SECONDS) -> dict[str, bool]:
+        """Final sync of each tenant to its lease's gen-{epoch}, then stop replicating it.
+
+        The caller must already have stopped writes to these tenants. For each lease: make
+        sure a Litestream process is running at that epoch (a crashed one is restarted, so it
+        uploads what it missed), SIGTERM it, and wait until `timeout` for all of them to exit.
+        Litestream syncs the WAL to S3 when it gets SIGTERM and exits 0 once that's done.
+
+        Returns {tenant_id: True} only for a process that exited 0. False means the newest
+        writes may not be in S3: no process could be started, it was killed at the timeout,
+        or it exited non-zero (including dying to the signal before Litestream handled it).
+        """
+        results: dict[str, bool] = {}
+        procs: dict[str, subprocess.Popen] = {}
+        for lease in leases:
+            tenant_id = lease.tenant_id
+            try:
+                self.start(lease)
+            except Exception:
+                log.exception("starting litestream to flush %s failed", tenant_id)
+                results[tenant_id] = False
+                continue
+            with self._guard:
+                running = self._running.pop(tenant_id, None)
+                if running is not None:
+                    running.config_path.unlink(missing_ok=True)
+                    if running.proc.poll() is None:
+                        running.proc.send_signal(signal.SIGTERM)
+            if running is None:
+                # start() found no database file: nothing to flush, nothing to restore later.
+                log.error("cannot flush %s: no database file", tenant_id)
+                results[tenant_id] = False
+                continue
+            procs[tenant_id] = running.proc
+
+        deadline = time.monotonic() + timeout
+        for tenant_id, proc in procs.items():
+            try:
+                code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                code = None
+            results[tenant_id] = code == 0
+            if code == 0:
+                log.info("flushed %s to S3", tenant_id)
+            else:
+                log.error(
+                    "final sync of %s did not finish (%s): its newest writes may not be in S3",
+                    tenant_id,
+                    f"exit code {code}" if code is not None else f"killed after {timeout}s",
+                )
+        return results
 
     def stop_all(self, timeout: float = STOP_TIMEOUT_SECONDS) -> None:
         """Shutdown: SIGTERM everything and wait, so Litestream can do its final sync."""

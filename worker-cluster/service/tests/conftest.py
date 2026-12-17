@@ -1,5 +1,7 @@
 """Shared fixtures: an in-memory DynamoDB (moto) with the placement and tenants tables."""
 
+import threading
+
 import boto3
 import pytest
 from fastapi.testclient import TestClient
@@ -74,6 +76,8 @@ def client(tmp_path, monkeypatch, placement, catalog):
     monkeypatch.setattr(main, "TASK_ID", "task-under-test")
     monkeypatch.setattr(main, "_leases", {})
     monkeypatch.setattr(main, "_locks", {})
+    monkeypatch.setattr(main, "_draining", set())
+    monkeypatch.setattr(main, "_shutting_down", threading.Event())
     monkeypatch.setattr(main, "_replicator", None)
     main.app.dependency_overrides[get_placement_client] = lambda: placement
     main.app.dependency_overrides[get_tenant_catalog] = lambda: catalog

@@ -14,7 +14,7 @@ does not make the run fail.
 | SQL through the edge (`/v1/exec`, `/v1/query`) | Works | `dataPlane` in `edge/infra/cdk.json` matching the deployed ALB |
 | Suspend / resume | Works | Nothing: a status write, enforced by the edge and the worker guards |
 | Move: rebalance **dry run** | Works | Nothing: plans moves without making them |
-| Move: real rebalance | **Blocked** | Worker `drain` (CL-10) and `adopt` with `check_only` (CL-06) |
+| Move: real rebalance | **Blocked** | Worker `adopt` with `check_only` (CL-06). `drain` (CL-10) is built |
 | Failover on task stop | **Blocked** | Worker `adopt` (CL-06) |
 | Delete a placed tenant | **Blocked at `ReleaseOnWorkers`** | Worker `DELETE /tenants/{id}`; the tenant stays `DELETING` until then |
 | Delete a tenant that was never placed | Works | Nothing |
@@ -168,12 +168,13 @@ endpoint ships.
 |---|---|---|
 | `DELETE /tenants/{id}` (stop Litestream, release the lease, remove the files; `409 TENANT_NOT_DELETING` unless the row says `DELETING`/`DELETED`) | Step 7; then deploy with `-c requireWorkerDelete=true` | [delete-workflow.md](interfaces/delete-workflow.md) |
 | `POST /tenants/{id}/adopt`, incl. `check_only`, epoch check in the acquire (`409 EPOCH_MISMATCH`), serve only after the first snapshot | Failover; then `-c placementFailoverEnabled=true` | [placement-controller.md](interfaces/placement-controller.md) |
-| `POST /tenants/{id}/drain` | Real rebalance moves (with `adopt`); then `-c placementRebalanceEnabled=true` | [placement-controller.md](interfaces/placement-controller.md) |
+| ~~`POST /tenants/{id}/drain`~~ **done (CL-10)** | Real rebalance moves (with `adopt`); then `-c placementRebalanceEnabled=true` | [placement-controller.md](interfaces/placement-controller.md) |
 | `POST /tenants/{id}` and `adopt` refuse `DELETING`/`DELETED` tenants; heartbeat stops renewing them | Closes a race between a late provision and a delete | [delete-workflow.md](interfaces/delete-workflow.md) |
 
-A draft of `drain` and `adopt` exists outside the repo (`cl-06-10/drain-adopt.diff`), written
-before CL-07 replication merged; it has no `check_only`, no epoch check in the acquire and no
-`DELETE`, so it needs those before either switch is turned on.
+`drain` is merged (CL-10). A draft of `adopt` exists outside the repo
+(`cl-06-10/drain-adopt.diff`), written before CL-07 replication merged; it has no
+`check_only`, no epoch check in the acquire and no `DELETE`, so it needs those before either
+switch is turned on.
 
 ## 8. Scenario recipes, by hand
 

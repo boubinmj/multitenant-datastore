@@ -6,8 +6,8 @@ tenants move when the tasks are uneven (rebalance), and where the tenants of a s
 `controller/infra/control_plane/placement_controller.py` (`ControlPlaneStack`), code in
 `controller/infra/lambdas/placement/`.
 
-**Status: PROPOSED.** The rebalance needs two worker endpoints that don't exist yet
-(`drain`, CL-10; `adopt`, CL-06), and failover needs `adopt`. Until they do, the rebalance
+**Status: PROPOSED.** The rebalance needs two worker endpoints: `drain` (CL-10, built) and
+`adopt` (CL-06, not built yet). Failover needs `adopt`. Until they do, the rebalance
 schedule and the failover rule stay off. Open questions are at
 the end.
 
@@ -148,9 +148,14 @@ adopts; the wait between calls is in the workflow, not the Lambda.
 
 ### Worker endpoints needed (CL-10, CL-06)
 
-Not built yet. Both answer in the edge error format (`{"error": {"code", ...}}`).
+`drain` is built (CL-10); `adopt` is not yet. Both answer in the edge error format
+(`{"error": {"code", ...}}`).
 
-**`POST /tenants/{id}/drain`**, body `{"epoch": e}` (CL-10)
+**`POST /tenants/{id}/drain`**, body `{"epoch": e}` (CL-10, built: `drain_tenant` in
+`worker-cluster/service/app/main.py`). Besides `200` and `409 WRONG_OWNER` it can answer
+`503 FLUSH_FAILED` or `503 PLACEMENT_UNAVAILABLE` (still the owner, serving again) and
+`409 DRAIN_IN_PROGRESS` (a drain of the same tenant is running); all of these are
+`drain_refused`.
 
 1. If this task does not hold the tenant's lease at epoch `e`: `409 WRONG_OWNER`.
 2. Stop taking new statements for the tenant (they get `409 WRONG_OWNER`, so the router
