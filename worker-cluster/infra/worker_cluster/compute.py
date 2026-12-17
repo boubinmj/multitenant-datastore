@@ -18,6 +18,9 @@ from worker_cluster.tracing import XRAY_ENV, add_xray_daemon
 
 SERVICE_DIR = Path(__file__).resolve().parents[2] / "service"
 API_PORT = 8080
+# CP-10's migrations queue. Its name is fixed, like the tables, so this stack builds the ARN
+# and URL itself: the control plane deploys after this stack (work-queues.md).
+MIGRATIONS_QUEUE_NAME = "mtdb-dev-migrations-q"
 # Tag on every per-tenant KMS key. Must match KMS_TENANT_TAG in
 # controller/infra/control_plane/provision_workflow.py.
 KMS_TENANT_TAG = "mtdb:tenant_id"
@@ -137,13 +140,62 @@ class WorkerService(Construct):
                 resources=[placement_table.table_arn],
             )
         )
-        # Status reads for the ACTIVE guard. Read-only: the control plane (CP-04/CP-05)
-        # creates tenant rows and changes their status.
+        # Status reads for the ACTIVE guard. The control plane (CP-04/CP-05) creates tenant
+        # rows and changes their status.
         self.task_role.add_to_policy(
             iam.PolicyStatement(
                 sid="TenantStatus",
                 actions=["dynamodb:GetItem"],
                 resources=[tenants_table.table_arn],
+            )
+        )
+        # CL-11: after a migration the worker copies the version to schema_ver (and stamps
+        # updated_at). The condition limits UpdateItem to those attributes, so the worker
+        # still can't change a tenant's status, quota or key.
+        self.task_role.add_to_policy(
+            iam.PolicyStatement(
+                sid="TenantSchemaVersion",
+                actions=["dynamodb:UpdateItem"],
+                resources=[tenants_table.table_arn],
+                conditions={
+                    "ForAllValues:StringEquals": {
+                        "dynamodb:Attributes": ["tenant_id", "schema_ver", "updated_at"]
+                    },
+                    "StringEqualsIfExists": {"dynamodb:ReturnValues": "NONE"},
+                },
+            )
+        )
+
+        # CL-11: consume migrations-q (CP-10), through the SQS endpoint (network.py).
+        migrations_queue_arn = stack.format_arn(
+            service="sqs",
+            resource=MIGRATIONS_QUEUE_NAME,
+            arn_format=ArnFormat.NO_RESOURCE_NAME,
+        )
+        self.task_role.add_to_policy(
+            iam.PolicyStatement(
+                sid="MigrationsQueue",
+                actions=[
+                    "sqs:ReceiveMessage",
+                    "sqs:DeleteMessage",
+                    "sqs:ChangeMessageVisibility",
+                    "sqs:GetQueueAttributes",
+                ],
+                resources=[migrations_queue_arn],
+            )
+        )
+        # CL-11: answer CP-11's .waitForTaskToken. These actions take no resource ARN (the
+        # token names the execution), so "*" is the only choice; a call works only with a
+        # live token from a message on the queue above.
+        self.task_role.add_to_policy(
+            iam.PolicyStatement(
+                sid="MigrationCallbacks",
+                actions=[
+                    "states:SendTaskSuccess",
+                    "states:SendTaskFailure",
+                    "states:SendTaskHeartbeat",
+                ],
+                resources=["*"],
             )
         )
 
@@ -187,6 +239,11 @@ class WorkerService(Construct):
                 # Optional: LITESTREAM_DEFAULT_KMS_KEY_ID for tenants without their own key.
                 "TENANT_BUCKET_NAME": bucket.bucket_name,
                 "TENANT_BUCKET_REGION": bucket.env.region,
+                # CL-11: every task consumes this queue (app/migrations.py).
+                "MIGRATIONS_QUEUE_URL": (
+                    f"https://sqs.{stack.region}.{stack.url_suffix}/{stack.account}/"
+                    f"{MIGRATIONS_QUEUE_NAME}"
+                ),
                 # CL-14: send traces to the X-Ray daemon sidecar below.
                 **XRAY_ENV,
             },

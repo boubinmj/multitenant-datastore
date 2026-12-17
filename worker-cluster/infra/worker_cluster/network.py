@@ -83,6 +83,9 @@ class WorkerNetwork(Construct):
             "LogsEndpoint": ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS,
             # CL-14: the X-Ray daemon sidecars send traces here.
             "XRayEndpoint": ec2.InterfaceVpcEndpointAwsService.XRAY,
+            # CL-11: the workers receive from migrations-q and answer CP-11's task tokens.
+            "SqsEndpoint": ec2.InterfaceVpcEndpointAwsService.SQS,
+            "StepFunctionsEndpoint": ec2.InterfaceVpcEndpointAwsService.STEP_FUNCTIONS,
         }
         for endpoint_id, service in interface_endpoints.items():
             self.vpc.add_interface_endpoint(

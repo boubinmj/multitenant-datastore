@@ -12,6 +12,7 @@ The worker cluster stores each tenant's data in its own SQLite file and runs SQL
 | CL-07 | Litestream replication of each owned tenant to `gen-{epoch}`, per-tenant KMS | [service/app/replication.py](service/app/replication.py) |
 | CL-13 | Point-in-time restore command, nightly restore + `integrity_check`, RPO / RTO measurement | [service/app/pitr.py](service/app/pitr.py), [service/app/verify_backups.py](service/app/verify_backups.py), [infra/worker_cluster/backup_verifier.py](infra/worker_cluster/backup_verifier.py), [scripts/rpo_probe.py](scripts/rpo_probe.py) |
 | CL-10 | Graceful hand-off: `POST /tenants/{id}/drain` for moves, and a SIGTERM shutdown that stops accepting, flushes every tenant's WAL to S3 and only then releases its lease | [service/app/main.py](service/app/main.py) (`drain_tenant`, `shutdown`), [service/app/replication.py](service/app/replication.py) (`flush`), [service/tests/test_drain.py](service/tests/test_drain.py) |
+| CL-11 | Migration worker: consumes `mtdb-dev-migrations-q`, applies `up.sql` and the version bump in one transaction, copies it to `schema_ver`, answers CP-11's task token | [service/app/migrations.py](service/app/migrations.py), [service/app/main.py](service/app/main.py) (`run_migration`, `dispatch_migration`), [service/tests/test_migrations.py](service/tests/test_migrations.py) |
 | CL-14 | Per-tenant metrics (latency, errors, DB size, replication lag, lease age), X-Ray traces of router → worker, CloudWatch dashboard | [service/app/metrics.py](service/app/metrics.py), [service/app/tracing.py](service/app/tracing.py), [infra/worker_cluster/tracing.py](infra/worker_cluster/tracing.py), [infra/worker_cluster/dashboard.py](infra/worker_cluster/dashboard.py) |
 
 ### Layout
@@ -26,7 +27,7 @@ worker-cluster/
 
 - **Network** The VPC has no internet gateway and no NAT. Resources inside it reach AWS services only through VPC endpoints:
   - Gateway endpoints (free): S3 and DynamoDB. S3 is also needed for image pulls, because ECR stores image layers in S3.
-  - Interface endpoints: ECR API, ECR Docker registry, CloudWatch Logs and X-Ray (CL-14).
+  - Interface endpoints: ECR API, ECR Docker registry, CloudWatch Logs, X-Ray (CL-14), and SQS and Step Functions (CL-11). Each interface endpoint costs about $7/month.
 - **Storage** A private bucket encrypted with the AWS managed key (`aws/s3`), which only accepts HTTPS requests. Keys are laid out like this:
   ```
   tenants/{tenant_id}/gen-{epoch}/ltx/...   (written by Litestream, see Replication)
@@ -41,7 +42,7 @@ Each query task needs to know whether it owns a tenant and whether the tenant is
 
 **Deploy order:** this stack first, then the control plane stack. This stack publishes `/mtdb/dev/worker-cluster/{vpc-id,private-subnet-id,cluster-name,service-name}` in SSM, and the control plane reads them at deploy time.
 
-`tenants` (read-only for the worker, `GetItem`): `status` for the ACTIVE guard and `kms_key_arn` for backups. Client: [service/app/tenants.py](service/app/tenants.py).
+`tenants` (`GetItem`, plus `UpdateItem` limited by IAM to `schema_ver` and `updated_at`): `status` for the ACTIVE guard, `kms_key_arn` for backups, and `schema_ver`, which the worker sets after a migration (CL-11). Client: [service/app/tenants.py](service/app/tenants.py).
 
 `placement` (`GetItem` and `UpdateItem`):
 
@@ -195,6 +196,7 @@ Segments go over UDP to an X-Ray daemon sidecar in the same task (`127.0.0.1:200
 | `GET` | `/health` | | `{"status": "ok", "task_id": "..."}` |
 | `POST` | `/tenants/{id}` | | Called by the control plane's provision workflow (CP-05). Takes the tenant's lease, creates `{id}.db` in WAL mode and starts replicating it. Doesn't write the tenants row: the tenant can't run SQL until the control plane marks it `ACTIVE`. Returns `201` with `owner_task`, `owner_addr` and `epoch` |
 | `POST` | `/tenants/{id}/execute` | `{"sql": "...", "params": [...] or {...}}` | `{"columns": [...], "rows": [...], "rowcount": n}` |
+| `POST` | `/tenants/{id}/migrate` | `{"version": n, "sql_key": "migrations/v{n}/up.sql", "task_token"?}` | Internal (CL-11): another task's queue consumer forwards a migration job here, to the owner. `200 {"tenant_id", "version", "outcome", "schema_ver"}` means the job is finished, so the message can be deleted. `outcome` is `applied`, `already_applied`, `failed` (reported to CP-11) or `abandoned` (CP-11 had stopped waiting, so nothing was applied). Any other answer means retry |
 | `POST` | `/tenants/{id}/drain` | `{"epoch": e}` | Called by the placement controller's move (CP-07). Stops serving the tenant, flushes it to `gen-{e}` and releases the lease, keeping the epoch. `200 {"tenant_id", "epoch", "released": true}`. Any other answer means this task still owns the tenant |
 
 Errors use the edge format, `{"error": {"code": "WRONG_OWNER", "message": "...", "request_id": "..."}}`. The router passes them through unchanged, except `WRONG_OWNER`, which it retries itself.
@@ -231,6 +233,9 @@ Errors use the edge format, `{"error": {"code": "WRONG_OWNER", "message": "...",
 | 409 | `WRONG_OWNER` | This task doesn't hold the tenant's lease at the current epoch. The router should look up the owner again and retry |
 | 409 | `TENANT_EXISTS` | `POST /tenants/{id}` for a tenant this task already has |
 | 409 | `DRAIN_IN_PROGRESS` | `drain` while a drain of the same tenant is running |
+| 400 | `INVALID_MIGRATION` | `migrate` body is invalid (`sql_key` must be under `migrations/`) |
+| 503 | `MIGRATION_RETRY` | `migrate` couldn't finish for now (Step Functions, S3 or DynamoDB unreachable, or the tenant still `PROVISIONING`). Retry |
+| 503 | `MIGRATIONS_UNAVAILABLE` | `migrate` on a task with no bucket configured (local `docker compose`) |
 | 503 | `FLUSH_FAILED` | `drain`: the final sync to S3 didn't finish. The lease is kept and the tenant served again |
 | 413 | `DB_SIZE_LIMIT` | The write would make the database larger than `MAX_DB_BYTES` |
 | 503 | `PLACEMENT_UNAVAILABLE` | DynamoDB can't be reached, so ownership can't be confirmed. Safe to retry |
@@ -263,6 +268,45 @@ A drained task keeps the tenant's local file, so a rollback to it (`adopt`, CL-0
 **Time budget on SIGTERM** (stop timeout 60 s): up to 5 s for in-flight requests, up to 6 s for a statement still running, and up to 35 s for the flush.
 
 **How it's tested.** [tests/test_drain.py](service/tests/test_drain.py) runs real replicator processes, using a fake Litestream ([tests/fake_litestream.py](service/tests/fake_litestream.py)) that uploads only at startup and on SIGTERM. Writer threads insert rows through the API while a drain or a shutdown happens. Afterwards the uploaded copy must contain exactly the acknowledged rows, and every write after the drain must have been refused with `WRONG_OWNER`. A control test kills the replicator instead, and shows that the same setup does lose writes.
+
+### Migrations (CL-11)
+
+CP-11 uploads `migrations/v{n}/up.sql` and sends one message per tenant to `mtdb-dev-migrations-q` (format in [work-queues.md](../docs/interfaces/work-queues.md)). Every worker task long-polls the queue, one message at a time.
+
+**Who runs a job.** Any task can receive any message. If the receiving task holds the tenant's lease, it runs the job itself. Otherwise it forwards the job to the owner's `POST /tenants/{id}/migrate` (`owner_addr` in `placement`) and deletes the message on `200`. The forward is the option the CP-10 contract recommends, so a message isn't sent back to the queue just because the wrong task got it, and the DLQ only holds jobs that really failed. If the tenant has no live owner (it's moving or orphaned), the message is left on the queue and retried.
+
+**On the owner**, in this order:
+
+1. Lease check (`409 WRONG_OWNER` → retry), then the tenant's status.
+2. If there's a `task_token`: `SendTaskHeartbeat`. If CP-11 has stopped waiting (`TaskTimedOut`, `InvalidToken`), apply nothing and delete the message (outcome `abandoned`).
+3. Status: `ACTIVE` and `SUSPENDED` are migrated. `PROVISIONING` is retried later. `DELETING`, `DELETED` or no row is a permanent failure.
+4. Fetch `up.sql` from S3 (up to 1 MiB).
+5. Under the tenant lock, in **one SQLite transaction**: check the file's `PRAGMA user_version`, run `up.sql`, and set `user_version = n`. Statements for the tenant wait meanwhile.
+6. Copy the version to `schema_ver` in `tenants` (conditional: forward only, never creates a row).
+7. `SendTaskSuccess` with `{"tenant_id", "schema_ver"}`, then delete the message.
+
+**The version lives in the database file.** `PRAGMA user_version` is set in the same transaction as `up.sql`, so the schema and its version can't disagree. It also travels with the file into S3 backups and restores. `tenants.schema_ver` is a copy. If writing it (or the callback) fails, the message comes back. The file then already says `n`, so the redelivery only repeats the copy and the callback.
+
+| `user_version` when the job runs | Result |
+|---|---|
+| `n - 1` | Applied → `SendTaskSuccess` |
+| `n` or more | Nothing to do (a redelivery) → `SendTaskSuccess` again |
+| below `n - 1` | Never skips a version → `SendTaskFailure` |
+
+**Permanent failures** are reported at once with `SendTaskFailure` (error `MigrationFailed`, cause = the reason) and the message is deleted. Permanent failures include: SQL errors, a version gap, a missing `up.sql`, running longer than `MIGRATION_TIMEOUT_SECONDS`, growing past `MAX_DB_BYTES`, or a deleted tenant. Any failure rolls the whole transaction back. Everything else (an unreachable service, no owner, the tenant moving) leaves the message on the queue, and after 5 receives SQS moves it to the DLQ.
+
+**What `up.sql` may contain.** It may contain any number of statements, including `SAVEPOINT`. It may not contain `BEGIN`/`COMMIT`/`ROLLBACK` (they would end the migration's transaction), `ATTACH`, `load_extension`, or any `PRAGMA` except read-only introspection. That rules out `PRAGMA user_version`, which only the worker sets. `VACUUM` can't run inside a transaction either.
+
+**Drain and shutdown.** If a drain or a SIGTERM starts while `up.sql` is running, the migration is interrupted and rolled back, and the job is retried on the next owner. It never commits after the final sync (CL-10).
+
+**Visibility timeout.** A migration is capped at 120 s, and a forwarded call times out at 200 s. Both are inside the queue's 5-minute visibility timeout, so the worker never needs to extend it.
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `MIGRATIONS_QUEUE_URL` | set by CDK | Queue to consume. **If unset, the task doesn't consume** (`docker compose`) |
+| `MIGRATION_TIMEOUT_SECONDS` | `120` | Longest `up.sql` run; longer is a permanent failure |
+
+The SQS and Step Functions clients take their region from the queue URL (`https://sqs.{region}.amazonaws.com/...`), then `AWS_REGION`, `AWS_DEFAULT_REGION`, then the bucket's region. The CDK doesn't set `AWS_REGION` for the worker container. If migrations can't be set up for any reason, the task logs `migrations are OFF` at ERROR and keeps serving queries, so a migrations problem never stops the worker from starting.
 
 ### Setup
 
