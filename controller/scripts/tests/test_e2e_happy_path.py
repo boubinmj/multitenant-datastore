@@ -9,8 +9,11 @@ class FakeWorld:
     """Tenant status, an edge that refuses non-ACTIVE tenants, and the workflow runs."""
 
     def __init__(self, *, provision_fails=None, delete_error=None, suspend_ignored=False,
-                 existing=None):
+                 existing=None, not_provisioned_calls=()):
         self.status = existing
+        # Data calls (1-based) that the gateway refuses: usage plan not on that host yet.
+        self.not_provisioned_calls = set(not_provisioned_calls)
+        self.data_calls = 0
         self.quota = {"requests_per_day": 100000}
         self.calls = []
         self.rows = []
@@ -61,6 +64,9 @@ class FakeDb:
         self.w = world
 
     def _check(self):
+        self.w.data_calls += 1
+        if self.w.data_calls in self.w.not_provisioned_calls:
+            raise ForbiddenError(403, "TENANT_NOT_PROVISIONED", "Tenant has no usage plan yet")
         if self.w.status != "ACTIVE" and not (
             self.w.suspend_ignored and self.w.status == "SUSPENDED"
         ):
@@ -187,6 +193,27 @@ def test_failed_provision_skips_the_tenant_steps():
     assert "NoWorkerAvailable" in results[0].detail
     assert [r.outcome for r in results[1:5]] == ["SKIP"] * 4
     assert outcomes["7."] == "SKIP"
+
+
+def test_usage_plan_403_after_the_first_success_is_retried():
+    # Seen in dev: CREATE passed, the INSERT right after got 403 TENANT_NOT_PROVISIONED.
+    world = FakeWorld(not_provisioned_calls={2, 3, 5})
+    results = _path(world).run(rebalance_dry_run=True)
+    assert _outcomes(results)["3."] == "PASS"
+    assert world.rows == [[1]]  # the refused INSERT never ran, the retry inserted once
+
+
+def test_usage_plan_403_does_not_count_as_suspended():
+    world = FakeWorld(suspend_ignored=True, not_provisioned_calls={4})
+    results = _path(world).run(keep=True)
+    assert _outcomes(results)["4."] == "FAIL"
+
+
+def test_usage_plan_that_never_arrives_fails_after_the_timeout():
+    world = FakeWorld(not_provisioned_calls=set(range(2, 10_000)))
+    results = _path(world).run(keep=True)
+    assert _outcomes(results)["3."] == "FAIL"
+    assert "usage plan" in results[2].detail
 
 
 def test_suspend_that_never_reaches_the_edge_times_out():

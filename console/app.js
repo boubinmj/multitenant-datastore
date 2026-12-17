@@ -140,7 +140,20 @@ function actionButton(label, kind, id, danger = false) {
   return b;
 }
 
+// While any tenant is mid-transition, refresh every few seconds so PROVISIONING -> ACTIVE
+// shows up without clicking Refresh.
+const IN_FLIGHT = new Set(["PROVISIONING", "DELETING"]);
+const AUTO_REFRESH_MS = 3000;
+let autoTimer = null;
+
+function scheduleAutoRefresh(tenants) {
+  clearTimeout(autoTimer);
+  autoTimer = null;
+  if (tenants.some((t) => IN_FLIGHT.has(t.status))) autoTimer = setTimeout(refresh, AUTO_REFRESH_MS);
+}
+
 function render(tenants) {
+  scheduleAutoRefresh(tenants);
   const rows = $("#rows");
   rows.replaceChildren();
   $("#empty").hidden = tenants.length > 0;

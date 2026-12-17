@@ -12,7 +12,7 @@ import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-API = os.getenv("MTDS_API_URL", "https://ilgwxqjlw1.execute-api.us-east-2.amazonaws.com/dev/").rstrip("/") + "/"
+API = os.getenv("MTDS_API_URL", "https://7sc7gusjri.execute-api.us-east-2.amazonaws.com/dev/").rstrip("/") + "/"
 PORT = int(os.getenv("PORT", "5173"))
 FORWARD_HEADERS = ("authorization", "content-type")
 

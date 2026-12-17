@@ -68,6 +68,9 @@ REQUIRED_PARAMETERS = (
 # (controller/infra/lambdas/delete/release_tenant.py), not a bug in this run.
 DELETE_BLOCKED_ERRORS = ("WorkerDeleteUnsupported",)
 
+# 403 from API Gateway when the tenant's API key is not (yet) in a usage plan on this host.
+NOT_PROVISIONED = "TENANT_NOT_PROVISIONED"
+
 PASS, FAIL, BLOCKED, SKIP = "PASS", "FAIL", "BLOCKED", "SKIP"
 
 
@@ -341,6 +344,25 @@ class HappyPath:
         except ForbiddenError as e:
             return False, e
 
+    def _gateway(self, fn):
+        """Run `fn`, retrying while API Gateway answers 403 TENANT_NOT_PROVISIONED.
+
+        A new tenant's usage plan reaches API Gateway's hosts one by one: for a while after
+        create, one call can pass and the next be refused (seen in dev: 200, then 403, 18 s
+        after the plan was made). That 403 comes from the gateway before the request reaches
+        the data plane, so the statement never ran and retrying it is safe, INSERT included.
+        """
+
+        def attempt():
+            try:
+                return (fn(),)
+            except ForbiddenError as e:
+                if e.code != NOT_PROVISIONED:
+                    raise
+                return None
+
+        return self._wait("the tenant's usage plan to reach every API Gateway host", attempt)[0]
+
     def sql(self) -> str:
         # Right after create the edge may still answer 403 for up to ~15 s (authorizer caches,
         # usage plan propagation).
@@ -349,8 +371,8 @@ class HappyPath:
             return ok
 
         self._wait("the first statement to be accepted (403 until the edge caches expire)", first)
-        self.db.execute("INSERT INTO t VALUES (?)", [1])
-        rows = self.db.query("SELECT x FROM t")["rows"]
+        self._gateway(lambda: self.db.execute("INSERT INTO t VALUES (?)", [1]))
+        rows = self._gateway(lambda: self.db.query("SELECT x FROM t"))["rows"]
         if rows != [[1]]:
             raise StepFailed(f"expected rows [[1]], got {rows}")
         return "exec + query returned [[1]]"
@@ -362,7 +384,8 @@ class HappyPath:
 
         def refused():
             ok, res = self._try(lambda: self.db.query("SELECT x FROM t"))
-            return (not ok) and res
+            # A late usage-plan 403 is not the suspension taking effect.
+            return (not ok) and res.code != NOT_PROVISIONED and res
 
         err = self._wait("queries to be refused with 403", refused, timeout=90)
         return f"SUSPENDED; queries now get 403 {err.code}"
