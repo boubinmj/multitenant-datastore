@@ -39,6 +39,11 @@ write), restore gen-{epoch} (or the newest earlier generation with a full copy),
 gen-{epoch+1}, and serve only once that generation's first full copy is in S3. While that runs
 the tenant is "restoring": statements get 409 WRONG_OWNER and a repeat adopt gets 503.
 
+Delete (CP-06, DELETE /tenants/{id}): once the control plane has marked a tenant DELETING,
+drop everything this task has for it: stop Litestream (no final sync: the backups are being
+deleted), release the lease, remove the files. Idempotent. POST /tenants/{id} and adopt refuse
+a DELETING or DELETED tenant, so nothing takes it back on afterwards.
+
 Migrations (CL-11, migrations.py): every task long-polls mtdb-dev-migrations-q. A job for a
 tenant this task holds runs here; any other job is forwarded to the owner's
 POST /tenants/{id}/migrate, and the message is deleted only once the job is done for good.
@@ -55,6 +60,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import threading
@@ -94,7 +100,7 @@ from app.placement import (
 )
 from app.replication import ReplicationConfig, Replicator, db_files
 from app.task_address import own_address
-from app.tenants import ACTIVE, TenantCatalog, get_tenant_catalog
+from app.tenants import ACTIVE, BEING_DELETED, TenantCatalog, get_tenant_catalog
 
 log = logging.getLogger("worker")
 # uvicorn configures only its own loggers; this makes the worker's lease logs visible too.
@@ -603,6 +609,7 @@ def _give_up(lease: Lease, placement: PlacementClient) -> None:
 def assign_tenant(
     tenant_id: str,
     placement: PlacementClient = Depends(get_placement_client),
+    catalog: TenantCatalog = Depends(get_tenant_catalog),
 ) -> dict:
     """Assign the tenant to this task: take the lease, get its database ready, replicate, serve.
 
@@ -617,9 +624,17 @@ def assign_tenant(
        WAL) if one exists, else create an empty one. If a backup exists but can't be restored,
        release the lease and answer 503 RESTORE_FAILED: never serve an empty file instead.
     3. Start replicating to gen-{epoch}.
+
+    A tenant that is DELETING or DELETED is refused (403 TENANT_NOT_ACTIVE), checked under the
+    tenant lock: a provision still running when the delete arrived must not create a lease and
+    a file after DELETE /tenants/{id} has dropped them.
     """
     path = _db_path(tenant_id)
     with _lock_for(tenant_id):
+        try:
+            _refuse_if_being_deleted(tenant_id, catalog)
+        except _CatalogUnavailable:
+            raise _error(503, "TENANTS_UNAVAILABLE", "cannot read the tenant's status") from None
         lease = _held_lease(tenant_id)
         if lease is not None and _locally_valid(lease, placement) and placement.holds(lease):
             if path.exists():
@@ -744,6 +759,108 @@ def drain_tenant(
     return {"tenant_id": tenant_id, "epoch": body.epoch, "released": True}
 
 
+# ---- delete (CP-06) ---------------------------------------------------------------------
+
+
+class _CatalogUnavailable(Exception):
+    """The tenants table couldn't be read."""
+
+
+def _refuse_if_being_deleted(tenant_id: str, catalog: TenantCatalog) -> None:
+    """403 TENANT_NOT_ACTIVE if the tenant is DELETING or DELETED. A tenant with no row yet is
+    allowed (local docker compose assigns before writing one). Raises _CatalogUnavailable."""
+    try:
+        status = catalog.get_status(tenant_id)
+    except Exception as exc:
+        log.exception("reading the status of %s failed", tenant_id)
+        raise _CatalogUnavailable() from exc
+    if status in BEING_DELETED:
+        raise _error(403, "TENANT_NOT_ACTIVE", f"tenant is {status}")
+
+
+def _litestream_meta_dir(path: Path) -> Path:
+    """Litestream's local working directory for a database: .{name}-litestream next to it."""
+    return path.with_name(f".{path.name}-litestream")
+
+
+@app.delete("/tenants/{tenant_id}")
+def delete_tenant(
+    tenant_id: str,
+    placement: PlacementClient = Depends(get_placement_client),
+    catalog: TenantCatalog = Depends(get_tenant_catalog),
+) -> dict:
+    """Drop everything this task has for a tenant being deleted (CP-06 ReleaseOnWorkers).
+
+    1. Status must be DELETING or DELETED, else 409 TENANT_NOT_DELETING and nothing changes: a
+       call for a live tenant must never wipe it. Tenants table unreachable: 503.
+    2. Take the tenant lock, so a running statement, migration or drain finishes first.
+    3. Drop the lease locally (stop renewing) and stop Litestream, without a final sync: the
+       tenant's backups are about to be deleted.
+    4. release(lease) in the placement table; the epoch stays. LeaseLost is fine (someone
+       else's lease, or already gone).
+    5. Remove {id}.db, -wal, -shm and Litestream's local directory.
+    6. 200 {"tenant_id", "released", "removed"}. Idempotent: a task with nothing for the tenant
+       answers 200 with both false.
+
+    503 (retried by the workflow) while an adopt is restoring the tenant here, or if the
+    release couldn't be written; the files are removed and the lease is no longer renewed
+    either way, so it lapses within 30 s.
+    """
+    path = _db_path(tenant_id)
+    try:
+        status = catalog.get_status(tenant_id)
+    except Exception:
+        log.exception("reading the status of %s failed", tenant_id)
+        raise _error(503, "TENANTS_UNAVAILABLE", "cannot read the tenant's status") from None
+    if status not in BEING_DELETED:
+        raise _error(
+            409, "TENANT_NOT_DELETING",
+            f"tenant is {status or 'not in the tenants table'}; only a DELETING tenant is dropped",
+        )
+    with _leases_guard:
+        restoring = tenant_id in _restoring
+    if restoring:
+        # The adopt holds the tenant lock for the whole restore; don't wait that long.
+        raise _error(503, "TENANT_RESTORING", "an adopt is restoring the tenant here; retry")
+
+    with _lock_for(tenant_id):
+        released = False
+        release_failed = False
+        lease = _held_lease(tenant_id)
+        if lease is not None:
+            _drop_lease(lease)  # stops renewing it, and stops its Litestream
+            try:
+                placement.release(lease)
+                released = True
+            except LeaseLost:
+                pass  # not ours any more, or already released
+            except Exception:
+                log.exception("releasing %s failed; it lapses within %ss", tenant_id, LEASE_SECONDS)
+                release_failed = True
+        elif _replicator is not None:
+            _replicator.stop(tenant_id)  # in case one outlived its lease
+        _acquired_at.pop(tenant_id, None)
+        _last_write.pop(tenant_id, None)
+
+        removed = False
+        for f in db_files(path):
+            if f.exists():
+                f.unlink(missing_ok=True)
+                removed = True
+        meta = _litestream_meta_dir(path)
+        if meta.exists():
+            shutil.rmtree(meta, ignore_errors=True)
+            removed = True
+
+    log.info("deleted %s here (released=%s, removed=%s)", tenant_id, released, removed)
+    if release_failed:
+        raise _error(
+            503, "PLACEMENT_UNAVAILABLE",
+            "files removed and replication stopped, but the lease release wasn't written; retry",
+        )
+    return {"tenant_id": tenant_id, "released": released, "removed": removed}
+
+
 # ---- adopt (CL-06) ----------------------------------------------------------------------
 
 # How long an adopt waits for its new generation's first full copy in S3 before giving up.
@@ -800,6 +917,7 @@ def adopt_tenant(
     body: AdoptRequest,
     request: Request,
     placement: PlacementClient = Depends(get_placement_client),
+    catalog: TenantCatalog = Depends(get_tenant_catalog),
 ) -> dict | JSONResponse:
     """Take the tenant over at body.from_epoch (CP-07 rebalance, CP-08 failover).
 
@@ -829,6 +947,12 @@ def adopt_tenant(
         _restoring.add(tenant_id)
     try:
         with _lock_for(tenant_id):
+            # A tenant being deleted is never taken on (403: the controller moves on). Checked
+            # under the lock, like POST /tenants/{id}, so it can't race DELETE /tenants/{id}.
+            try:
+                _refuse_if_being_deleted(tenant_id, catalog)
+            except _CatalogUnavailable:
+                raise _adopt_failed("cannot read the tenant's status") from None
             held = _held_lease(tenant_id)
             if held is not None and _locally_valid(held, placement):
                 try:

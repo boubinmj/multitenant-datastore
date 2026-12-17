@@ -13,6 +13,7 @@ The worker cluster stores each tenant's data in its own SQLite file and runs SQL
 | CL-13 | Point-in-time restore command, nightly restore + `integrity_check`, RPO / RTO measurement | [service/app/pitr.py](service/app/pitr.py), [service/app/verify_backups.py](service/app/verify_backups.py), [infra/worker_cluster/backup_verifier.py](infra/worker_cluster/backup_verifier.py), [scripts/rpo_probe.py](scripts/rpo_probe.py) |
 | CL-10 | Graceful hand-off: `POST /tenants/{id}/drain` for moves, and a SIGTERM shutdown that stops accepting, flushes every tenant's WAL to S3 and only then releases its lease | [service/app/main.py](service/app/main.py) (`drain_tenant`, `shutdown`), [service/app/replication.py](service/app/replication.py) (`flush`), [service/tests/test_drain.py](service/tests/test_drain.py) |
 | CL-06 adopt | `POST /tenants/{id}/adopt` (with `check_only`): the placement controller's failover and rebalance hand a tenant to this task at the epoch it read. Epoch-checked acquire (`409 EPOCH_MISMATCH`), restore, serve only once the new generation's first full copy is in S3 | [service/app/main.py](service/app/main.py) (`adopt_tenant`), [service/app/placement.py](service/app/placement.py) (`acquire_at`), [service/app/replication.py](service/app/replication.py) (`restorable_generation`, `has_full_copy`), [service/tests/test_adopt.py](service/tests/test_adopt.py) |
+| CP-06 worker side | `DELETE /tenants/{id}`: drops a `DELETING` tenant's lease, replication and files, so the control plane's delete workflow can finish. `POST /tenants/{id}` and `adopt` refuse `DELETING`/`DELETED` tenants | [service/app/main.py](service/app/main.py) (`delete_tenant`), [service/tests/test_delete.py](service/tests/test_delete.py) |
 | CL-11 | Migration worker: consumes `mtdb-dev-migrations-q`, applies `up.sql` and the version bump in one transaction, copies it to `schema_ver`, answers CP-11's task token | [service/app/migrations.py](service/app/migrations.py), [service/app/main.py](service/app/main.py) (`run_migration`, `dispatch_migration`), [service/tests/test_migrations.py](service/tests/test_migrations.py) |
 | CL-14 | Per-tenant metrics (latency, errors, DB size, replication lag, lease age), X-Ray traces of router → worker, CloudWatch dashboard | [service/app/metrics.py](service/app/metrics.py), [service/app/tracing.py](service/app/tracing.py), [infra/worker_cluster/tracing.py](infra/worker_cluster/tracing.py), [infra/worker_cluster/dashboard.py](infra/worker_cluster/dashboard.py) |
 
@@ -198,6 +199,7 @@ Segments go over UDP to an X-Ray daemon sidecar in the same task (`127.0.0.1:200
 | `GET` | `/health` | | `{"status": "ok", "task_id": "..."}` |
 | `POST` | `/tenants/{id}` | | Called by the control plane's provision workflow (CP-05). Takes the tenant's lease, creates `{id}.db` in WAL mode and starts replicating it. Doesn't write the tenants row: the tenant can't run SQL until the control plane marks it `ACTIVE`. Returns `201` with `owner_task`, `owner_addr` and `epoch` |
 | `POST` | `/tenants/{id}/execute` | `{"sql": "...", "params": [...] or {...}}` | `{"columns": [...], "rows": [...], "rowcount": n}` |
+| `DELETE` | `/tenants/{id}` | | Called by the control plane's delete workflow (CP-06) on the owner and every running task, once the tenant is `DELETING`. Stops Litestream, releases the lease, removes the files. `200 {"tenant_id", "released", "removed"}`; idempotent. See [Delete](#delete-cp-06) |
 | `POST` | `/tenants/{id}/adopt` | `{"from_epoch": e}` or `{"from_epoch": e, "check_only": true}` | Called by the placement controller's failover (CP-08) and rebalance (CP-07). Takes the tenant over at epoch `e`, restores it, and answers `200 {"tenant_id", "epoch": e+1, "owner_task", "owner_addr", "restored_from"}` once it's served. With `check_only`, only reports on a lease this task already holds. See [Adopt](#adopt-cl-06) |
 | `POST` | `/tenants/{id}/migrate` | `{"version": n, "sql_key": "migrations/v{n}/up.sql", "task_token"?}` | Internal (CL-11): another task's queue consumer forwards a migration job here, to the owner. `200 {"tenant_id", "version", "outcome", "schema_ver"}` means the job is finished, so the message can be deleted. `outcome` is `applied`, `already_applied`, `failed` (reported to CP-11) or `abandoned` (CP-11 had stopped waiting, so nothing was applied). Any other answer means retry |
 | `POST` | `/tenants/{id}/drain` | `{"epoch": e}` | Called by the placement controller's move (CP-07). Stops serving the tenant, flushes it to `gen-{e}` and releases the lease, keeping the epoch. `200 {"tenant_id", "epoch", "released": true}`. Any other answer means this task still owns the tenant |
@@ -235,10 +237,13 @@ Errors use the edge format, `{"error": {"code": "WRONG_OWNER", "message": "...",
 | 408 | `STATEMENT_TIMEOUT` | Statement ran longer than the timeout and was rolled back |
 | 409 | `WRONG_OWNER` | This task doesn't hold the tenant's lease at the current epoch. The router should look up the owner again and retry |
 | 409 | `TENANT_EXISTS` | `POST /tenants/{id}` for a tenant this task already has |
+| 403 | `TENANT_NOT_ACTIVE` | Also: `POST /tenants/{id}` or `adopt` for a tenant that is `DELETING` or `DELETED` |
+| 409 | `TENANT_NOT_DELETING` | `DELETE` for a tenant whose status isn't `DELETING` or `DELETED` (or that has no row). Nothing was changed |
+| 503 | `TENANTS_UNAVAILABLE` | `DELETE` or `POST /tenants/{id}` couldn't read the tenants table. Retry |
 | 409 | `EPOCH_MISMATCH` | `adopt`: the lease is free but at another epoch than `from_epoch`. Nothing was taken. The body also has `"epoch": <current>` at the top level |
 | 409 | `TENANT_RESTORING` | `drain` of a tenant an `adopt` is still restoring |
 | 500 | `ADOPT_FAILED` | `adopt` failed after taking the lease (restore failed, or no full copy appeared). The lease was released |
-| 503 | `TENANT_RESTORING` | `adopt` (also `check_only`) while this task's restore of the tenant is still running: it holds the lease but isn't serving yet |
+| 503 | `TENANT_RESTORING` | `adopt` (also `check_only`) while this task's restore of the tenant is still running: it holds the lease but isn't serving yet. `DELETE` answers the same then; retry |
 | 409 | `DRAIN_IN_PROGRESS` | `drain` while a drain of the same tenant is running |
 | 400 | `INVALID_MIGRATION` | `migrate` body is invalid (`sql_key` must be under `migrations/`) |
 | 503 | `MIGRATION_RETRY` | `migrate` couldn't finish for now (Step Functions, S3 or DynamoDB unreachable, or the tenant still `PROVISIONING`). Retry |
@@ -275,6 +280,66 @@ A drained task keeps the tenant's local file until the tenant is assigned to it 
 **Time budget on SIGTERM** (stop timeout 60 s): up to 5 s for in-flight requests, up to 6 s for a statement still running, and up to 35 s for the flush.
 
 **How it's tested.** [tests/test_drain.py](service/tests/test_drain.py) runs real replicator processes, using a fake Litestream ([tests/fake_litestream.py](service/tests/fake_litestream.py)) that uploads only at startup and on SIGTERM. Writer threads insert rows through the API while a drain or a shutdown happens. Afterwards the uploaded copy must contain exactly the acknowledged rows, and every write after the drain must have been refused with `WRONG_OWNER`. A control test kills the replicator instead, and shows that the same setup does lose writes.
+
+### Delete (CP-06)
+
+Deleting a tenant is a control-plane workflow (`mtdb-dev-delete-tenant`, [delete-workflow.md](../docs/interfaces/delete-workflow.md)). It marks the tenant `DELETING`, asks every worker to drop it, then deletes its S3 backups, schedules its KMS key for deletion, and marks it `DELETED`. The worker's part is `DELETE /tenants/{id}`. The workflow refuses to delete any backups until the tenant's **owner** answers it with `200`, so that no replicator can upload into the prefix after it's emptied.
+
+#### What `DELETE /tenants/{id}` does
+
+1. **Checks the status.** Only `DELETING` or `DELETED` tenants are dropped. Anything else, including no row, is `409 TENANT_NOT_DELETING` and nothing changes, so a mistaken call can never wipe a live tenant. If the tenants table can't be read: `503`.
+2. **Takes the tenant lock**, so a running statement, migration or drain finishes first.
+3. **Stops renewing the lease and stops Litestream**, without a final sync: the backups are about to be deleted.
+4. **Releases the lease** in `placement`. The epoch stays (epochs must never go back). If another task holds it, that's left alone.
+5. **Removes** `{id}.db`, `-wal`, `-shm` and Litestream's local `.{id}.db-litestream` directory.
+6. **Answers** `200 {"tenant_id", "released", "removed"}`: `released` says whether this task gave up a lease, `removed` whether it deleted any files.
+
+It is **idempotent**. A task that has nothing for the tenant (never had it, or already dropped it) answers `200` with both `false`, so the workflow can safely retry and ask every task.
+
+| Answer | Meaning | What the workflow does |
+|---|---|---|
+| `200` | Dropped (or nothing to drop) | Carries on to deleting backups |
+| `409 TENANT_NOT_DELETING` | The tenant isn't `DELETING`/`DELETED` here | Fails the run (`TenantNotDeleting`): the row and the worker disagree, a person should look |
+| `503 TENANT_RESTORING` | An `adopt` is restoring the tenant on this task right now | From the owner: retries (5, 10, 20, 40 s) |
+| `503 PLACEMENT_UNAVAILABLE` | Files removed and Litestream stopped, but the lease release couldn't be written. The lease isn't renewed, so it lapses within 30 s | From the owner: retries; the retry answers `200` |
+| `503 TENANTS_UNAVAILABLE` | Couldn't read the tenant's status; nothing changed | From the owner: retries |
+
+**Nothing takes the tenant back on.** `POST /tenants/{id}` (provisioning) and `adopt` (failover, rebalance) now answer `403 TENANT_NOT_ACTIVE` for a `DELETING` or `DELETED` tenant. Both check under the tenant lock, the same lock `DELETE` takes. So a provision that was still running when the delete started either finishes first and is then dropped by `DELETE`, or runs second and sees `DELETING`. Either way, no lease or file survives. The heartbeat needs no change for this: it only renews leases the task holds, and after `DELETE` it holds none. A `DELETING` tenant whose workflow hasn't reached the worker yet keeps its lease on purpose, because its owner must still be there to answer.
+
+#### How to use it
+
+**Delete a tenant.** You never call the worker directly. Delete through the admin API, as an admin, and the workflow calls every worker:
+
+```sh
+curl -s -X DELETE "${API}v1/admin/tenants/<tenant>" -H "Authorization: Bearer $TOKEN"   # 202, DELETING
+```
+
+Then watch the run, with `SM` and the helpers from the runbook's section 8:
+
+```sh
+aws stepfunctions describe-execution --query '[status,error]' \
+  --execution-arn $(aws stepfunctions list-executions --state-machine-arn $SM:mtdb-dev-delete-tenant \
+     --max-items 1 --query 'executions[0].executionArn' --output text)
+# ["SUCCEEDED", null]: the tenant is DELETED, tenants/<tenant>/ is empty, the key is PendingDeletion
+```
+
+**Finish tenants that got stuck in `DELETING`** before this endpoint existed (their runs failed with `WorkerDeleteUnsupported`):
+
+1. Deploy the worker cluster stack, so the running tasks have this endpoint.
+2. Send the admin `DELETE` once more for each stuck tenant. The API starts the next attempt (`-r1`, ...), and it picks up where the failed run stopped.
+3. Don't loop: each tenant has 5 attempts in total, then the API answers `500 WORKFLOW_FAILED`.
+
+**After every worker has this endpoint**, deploy the control plane with `-c requireWorkerDelete=true`. Then a task that isn't the owner but lacks the endpoint fails the run too, instead of keeping a stale file.
+
+**What to check in the worker logs:** `deleted <tenant> here (released=..., removed=...)`, one line per task.
+
+**Calling it by hand** (debugging only; the API only accepts calls from inside the VPC, so from a task or a Lambda in it):
+
+```sh
+curl -s -X DELETE http://<worker ip>:8080/tenants/<tenant>
+```
+
+This is refused with `409` unless the tenant is already `DELETING`. It never deletes backups, the key or the tenants row; only the workflow does that.
 
 ### Adopt (CL-06)
 
