@@ -12,6 +12,7 @@ The worker cluster stores each tenant's data in its own SQLite file and runs SQL
 | CL-07 | Litestream replication of each owned tenant to `gen-{epoch}`, per-tenant KMS | [service/app/replication.py](service/app/replication.py) |
 | CL-13 | Point-in-time restore command, nightly restore + `integrity_check`, RPO / RTO measurement | [service/app/pitr.py](service/app/pitr.py), [service/app/verify_backups.py](service/app/verify_backups.py), [infra/worker_cluster/backup_verifier.py](infra/worker_cluster/backup_verifier.py), [scripts/rpo_probe.py](scripts/rpo_probe.py) |
 | CL-10 | Graceful hand-off: `POST /tenants/{id}/drain` for moves, and a SIGTERM shutdown that stops accepting, flushes every tenant's WAL to S3 and only then releases its lease | [service/app/main.py](service/app/main.py) (`drain_tenant`, `shutdown`), [service/app/replication.py](service/app/replication.py) (`flush`), [service/tests/test_drain.py](service/tests/test_drain.py) |
+| CL-06 adopt | `POST /tenants/{id}/adopt` (with `check_only`): the placement controller's failover and rebalance hand a tenant to this task at the epoch it read. Epoch-checked acquire (`409 EPOCH_MISMATCH`), restore, serve only once the new generation's first full copy is in S3 | [service/app/main.py](service/app/main.py) (`adopt_tenant`), [service/app/placement.py](service/app/placement.py) (`acquire_at`), [service/app/replication.py](service/app/replication.py) (`restorable_generation`, `has_full_copy`), [service/tests/test_adopt.py](service/tests/test_adopt.py) |
 | CL-11 | Migration worker: consumes `mtdb-dev-migrations-q`, applies `up.sql` and the version bump in one transaction, copies it to `schema_ver`, answers CP-11's task token | [service/app/migrations.py](service/app/migrations.py), [service/app/main.py](service/app/main.py) (`run_migration`, `dispatch_migration`), [service/tests/test_migrations.py](service/tests/test_migrations.py) |
 | CL-14 | Per-tenant metrics (latency, errors, DB size, replication lag, lease age), X-Ray traces of router → worker, CloudWatch dashboard | [service/app/metrics.py](service/app/metrics.py), [service/app/tracing.py](service/app/tracing.py), [infra/worker_cluster/tracing.py](infra/worker_cluster/tracing.py), [infra/worker_cluster/dashboard.py](infra/worker_cluster/dashboard.py) |
 
@@ -115,7 +116,8 @@ The key is read once, when a tenant's replicator starts. A key change on the ten
 - **Where a tenant's backup is.** `s3://<TenantBucketName>/tenants/{id}/gen-{epoch}/`, where `epoch` is the epoch of the lease the owner held. Each epoch gets its own prefix, so a tenant's most recent data is in its highest `gen-*`. Litestream's own layout (LTX files) sits under it; read it with `litestream restore`, not by hand.
 - **Losing a tenant stops its uploads.** When this task loses a lease, it sends SIGTERM to that tenant's Litestream at once. A stale owner can only ever write to its own, older `gen-{epoch}`.
 - **Clean shutdown and drain lose nothing; a crash can lose about 1 s.** On SIGTERM or a drain the worker stops accepting writes and waits for the final sync before releasing leases (CL-10). If the task is killed outright, writes from the last sync interval are lost, and the leases are only freed when they expire (30 s).
-- **Not built yet:** restoring on takeover (a new owner starts empty; see Known limitations), and tagging old generations `generation-state=retired`.
+- **A new owner restores before it serves.** `POST /tenants/{id}` restores the newest earlier generation; `adopt` (CL-06) restores `gen-{from_epoch}` and serves only once its own generation has a full copy in S3. See [Adopt](#adopt-cl-06).
+- **Not built yet:** tagging old generations `generation-state=retired`.
 
 #### Settings
 
@@ -196,6 +198,7 @@ Segments go over UDP to an X-Ray daemon sidecar in the same task (`127.0.0.1:200
 | `GET` | `/health` | | `{"status": "ok", "task_id": "..."}` |
 | `POST` | `/tenants/{id}` | | Called by the control plane's provision workflow (CP-05). Takes the tenant's lease, creates `{id}.db` in WAL mode and starts replicating it. Doesn't write the tenants row: the tenant can't run SQL until the control plane marks it `ACTIVE`. Returns `201` with `owner_task`, `owner_addr` and `epoch` |
 | `POST` | `/tenants/{id}/execute` | `{"sql": "...", "params": [...] or {...}}` | `{"columns": [...], "rows": [...], "rowcount": n}` |
+| `POST` | `/tenants/{id}/adopt` | `{"from_epoch": e}` or `{"from_epoch": e, "check_only": true}` | Called by the placement controller's failover (CP-08) and rebalance (CP-07). Takes the tenant over at epoch `e`, restores it, and answers `200 {"tenant_id", "epoch": e+1, "owner_task", "owner_addr", "restored_from"}` once it's served. With `check_only`, only reports on a lease this task already holds. See [Adopt](#adopt-cl-06) |
 | `POST` | `/tenants/{id}/migrate` | `{"version": n, "sql_key": "migrations/v{n}/up.sql", "task_token"?}` | Internal (CL-11): another task's queue consumer forwards a migration job here, to the owner. `200 {"tenant_id", "version", "outcome", "schema_ver"}` means the job is finished, so the message can be deleted. `outcome` is `applied`, `already_applied`, `failed` (reported to CP-11) or `abandoned` (CP-11 had stopped waiting, so nothing was applied). Any other answer means retry |
 | `POST` | `/tenants/{id}/drain` | `{"epoch": e}` | Called by the placement controller's move (CP-07). Stops serving the tenant, flushes it to `gen-{e}` and releases the lease, keeping the epoch. `200 {"tenant_id", "epoch", "released": true}`. Any other answer means this task still owns the tenant |
 
@@ -232,6 +235,10 @@ Errors use the edge format, `{"error": {"code": "WRONG_OWNER", "message": "...",
 | 408 | `STATEMENT_TIMEOUT` | Statement ran longer than the timeout and was rolled back |
 | 409 | `WRONG_OWNER` | This task doesn't hold the tenant's lease at the current epoch. The router should look up the owner again and retry |
 | 409 | `TENANT_EXISTS` | `POST /tenants/{id}` for a tenant this task already has |
+| 409 | `EPOCH_MISMATCH` | `adopt`: the lease is free but at another epoch than `from_epoch`. Nothing was taken. The body also has `"epoch": <current>` at the top level |
+| 409 | `TENANT_RESTORING` | `drain` of a tenant an `adopt` is still restoring |
+| 500 | `ADOPT_FAILED` | `adopt` failed after taking the lease (restore failed, or no full copy appeared). The lease was released |
+| 503 | `TENANT_RESTORING` | `adopt` (also `check_only`) while this task's restore of the tenant is still running: it holds the lease but isn't serving yet |
 | 409 | `DRAIN_IN_PROGRESS` | `drain` while a drain of the same tenant is running |
 | 400 | `INVALID_MIGRATION` | `migrate` body is invalid (`sql_key` must be under `migrations/`) |
 | 503 | `MIGRATION_RETRY` | `migrate` couldn't finish for now (Step Functions, S3 or DynamoDB unreachable, or the tenant still `PROVISIONING`). Retry |
@@ -263,11 +270,33 @@ If the flush or the release fails, the two cases differ:
 | Flush fails | `503 FLUSH_FAILED`: the lease is kept, replication restarts, and the tenant is served again. The controller rolls the move back | Released anyway, logged at ERROR (`final sync failed`). The local file goes with the task, so keeping the lease would only delay the takeover |
 | Release fails | `503 PLACEMENT_UNAVAILABLE`, same as above: still the owner | Logged; the lease expires on its own within 30 s |
 
-A drained task keeps the tenant's local file, so a rollback to it (`adopt`, CL-06) can reuse it. The next `POST /tenants/{id}` on that task replaces it.
+A drained task keeps the tenant's local file until the tenant is assigned to it again. An `adopt` back onto it (a rolled-back move) restores from S3 anyway, which after a drain holds everything.
 
 **Time budget on SIGTERM** (stop timeout 60 s): up to 5 s for in-flight requests, up to 6 s for a statement still running, and up to 35 s for the flush.
 
 **How it's tested.** [tests/test_drain.py](service/tests/test_drain.py) runs real replicator processes, using a fake Litestream ([tests/fake_litestream.py](service/tests/fake_litestream.py)) that uploads only at startup and on SIGTERM. Writer threads insert rows through the API while a drain or a shutdown happens. Afterwards the uploaded copy must contain exactly the acknowledged rows, and every write after the drain must have been refused with `WRONG_OWNER`. A control test kills the replicator instead, and shows that the same setup does lose writes.
+
+### Adopt (CL-06)
+
+The placement controller moves tenants between tasks: **failover** when a task stops (CP-08), and **rebalance** when tasks are uneven (CP-07, after a `drain` on the old owner). In both, it reads the tenant's current epoch `e` and calls `POST /tenants/{id}/adopt {"from_epoch": e}` on the new owner. Contract: [placement-controller.md](../docs/interfaces/placement-controller.md).
+
+1. **Already the owner and serving:** `200` with the current lease, without a second restore. Adopt is idempotent; the controller's rollback relies on that. If this task's restore is still running: `503 TENANT_RESTORING`.
+2. **Acquire, only at epoch `e`.** One conditional write: (no owner OR lease expired) AND `epoch = e`, then the epoch becomes `e+1`. A live lease on another task is `409 WRONG_OWNER`. A free lease at another epoch is `409 EPOCH_MISMATCH` with the current epoch in the body. Never acquiring on a free lease alone matters: if another task took and released the tenant after the controller read `e`, restoring `gen-{e}` would drop everything written under the newer epoch.
+3. **Restore** `gen-{e}`, or, if it has no full copy, the newest earlier generation that has one. A generation without a full copy was never served (step 4), so skipping it loses nothing. If the tenant has no backup at all, it starts empty. If generations exist but none can be restored, the adopt fails rather than serve an empty database.
+4. **Replicate to `gen-{e+1}`, and serve only once its first full copy is in S3** (waits up to `ADOPT_FULL_COPY_TIMEOUT_SECONDS`).
+5. `200 {"tenant_id", "epoch": e+1, "owner_task", "owner_addr", "restored_from"}`.
+
+**While it restores**, the tenant's statements and migrations get `409 WRONG_OWNER` (the router retries, then answers `503 TENANT_UNAVAILABLE`), a repeat `adopt` or `check_only` gets `503`, and a `drain` gets `409 TENANT_RESTORING`. The heartbeat keeps renewing the lease, because a restore can take longer than a lease lasts.
+
+**Failures.** Anything that goes wrong after the acquire releases the lease and answers `500 ADOPT_FAILED`, never `503`. The controller reads any `503` as "still restoring, holds the lease" and would wait for it instead of rolling back or trying the next task. A call that outlives the controller's 120 s timeout keeps running and still ends with the tenant either served or released.
+
+**`check_only`** never acquires, restores or releases anything. `200` with the lease if this task holds it and serves the tenant, `503` while its restore runs, `409 WRONG_OWNER` if it doesn't hold a live lease. The controller probes a target this way after its first adopt, so a target whose restore failed is never made to restore again.
+
+**What "full copy" means.** Litestream v0.5 stores a generation in S3 as `gen-{e}/<level as 4 hex digits>/<first TXID>-<last TXID>.ltx`, with snapshots at level `0009`. A file whose first TXID is 1 holds every page of the database. Litestream writes one on its first upload of a database and with every snapshot (it takes one at startup), and a restore can start from one. So "has a full copy" means some file in the generation starts at TXID `0000000000000001`. This comes from reading the Litestream v0.5.18 source; the tests use a fake Litestream.
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `ADOPT_FULL_COPY_TIMEOUT_SECONDS` | `60` | How long an adopt waits for its new generation's first full copy before failing |
 
 ### Migrations (CL-11)
 
@@ -414,7 +443,7 @@ cdk destroy
 
 ### Known limitations
 
-- **Reassignment is manual.** `POST /tenants/{id}` restores the newest backup, but nothing calls it automatically when a task is replaced until the placement controller (CP-07) exists. After a deploy or crash, tenants are unavailable (`503 TENANT_UNAVAILABLE`) until they're reassigned.
+- **Reassignment is manual until failover is switched on.** The workers now have `adopt` (CL-06), so the control plane's failover workflow can move a stopped task's tenants on its own, once it's deployed with `-c placementFailoverEnabled=true`. Until then, after a deploy or crash, tenants are unavailable (`503 TENANT_UNAVAILABLE`) until they're reassigned by hand.
 - **Replication doesn't run locally.** `docker compose` sets no bucket, so replication is off.
 - **Litestream's behavior on SIGTERM isn't fully confirmed.** Its docs say it does a final sync on "a shutdown signal" without naming which signals. A flush counts only if Litestream exits 0, so a drain fails safe (`FLUSH_FAILED`) if it doesn't. Check the logs (`flushed <tenant> to S3`) on the first real drain or shutdown. The test uses a fake Litestream, so it doesn't check this.
 - **No direct access from outside the VPC.** Clients go through the edge API, its VPC link and the router's internal ALB.

@@ -6,9 +6,10 @@ tenants move when the tasks are uneven (rebalance), and where the tenants of a s
 `controller/infra/control_plane/placement_controller.py` (`ControlPlaneStack`), code in
 `controller/infra/lambdas/placement/`.
 
-**Status: PROPOSED.** The rebalance needs two worker endpoints: `drain` (CL-10, built) and
-`adopt` (CL-06, not built yet). Failover needs `adopt`. Until they do, the rebalance
-schedule and the failover rule stay off. Open questions are at
+**Status: PROPOSED.** The rebalance needs two worker endpoints: `drain` (CL-10) and
+`adopt` (CL-06). Failover needs `adopt`. Both are built; the rebalance schedule and the
+failover rule stay off until they're switched on (`placementRebalanceEnabled`,
+`placementFailoverEnabled`). Open questions are at
 the end.
 
 ## Who writes the placement table
@@ -148,8 +149,16 @@ adopts; the wait between calls is in the workflow, not the Lambda.
 
 ### Worker endpoints needed (CL-10, CL-06)
 
-`drain` is built (CL-10); `adopt` is not yet. Both answer in the edge error format
+Both are built: `drain` (CL-10) and `adopt` (CL-06, `adopt_tenant` in
+`worker-cluster/service/app/main.py`). Both answer in the edge error format
 (`{"error": {"code", ...}}`).
+
+As built, `adopt` answers `503` **only** while its own restore of the tenant is running
+(`TENANT_RESTORING`). Every other failure is `500 ADOPT_FAILED` after releasing the lease, or
+`500` before acquiring (e.g. DynamoDB unreachable), so the controller never mistakes it for
+"restoring". "Has a snapshot" is implemented as "has a file starting at TXID 1" (Litestream
+v0.5 writes one on its first upload and with every snapshot, and restores from it). A `drain`
+during a restore gets `409 TENANT_RESTORING` (`drain_refused`).
 
 **`POST /tenants/{id}/drain`**, body `{"epoch": e}` (CL-10, built: `drain_tenant` in
 `worker-cluster/service/app/main.py`). Besides `200` and `409 WRONG_OWNER` it can answer

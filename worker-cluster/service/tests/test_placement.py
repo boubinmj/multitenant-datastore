@@ -135,3 +135,69 @@ def test_config_requires_table_name(monkeypatch):
     monkeypatch.delenv("PLACEMENT_TABLE_NAME", raising=False)
     with pytest.raises(RuntimeError):
         PlacementConfig.from_env()
+
+
+# ---- acquire_at (CL-06 adopt): acquire only at the expected epoch ----------------------------
+
+from botocore.exceptions import ClientError  # noqa: E402
+
+from app.placement import EpochMismatch  # noqa: E402
+
+
+def test_acquire_at_matching_epoch_bumps_it(placement, clock):
+    first = placement.acquire("acme", "task-a", 30)
+    placement.release(first)
+    lease = placement.acquire_at("acme", "task-b", first.epoch, 30, owner_addr="10.0.0.9:8080")
+    assert (lease.owner_task, lease.epoch, lease.owner_addr) == ("task-b", first.epoch + 1, "10.0.0.9:8080")
+
+
+def test_acquire_at_expired_lease(placement, clock):
+    first = placement.acquire("acme", "task-a", 30)
+    clock.advance(30_001)
+    assert placement.acquire_at("acme", "task-b", first.epoch, 30).epoch == first.epoch + 1
+
+
+def test_acquire_at_refuses_a_live_lease(placement):
+    first = placement.acquire("acme", "task-a", 30)
+    with pytest.raises(LeaseConflict):
+        placement.acquire_at("acme", "task-b", first.epoch, 30)
+
+
+def test_acquire_at_refuses_a_free_lease_at_another_epoch(placement):
+    """Another task acquired and released after the controller read the epoch: restoring the
+    older generation would drop everything written under the newer one."""
+    first = placement.acquire("acme", "task-a", 30)
+    placement.release(first)
+    second = placement.acquire("acme", "task-c", 30)
+    placement.release(second)
+
+    with pytest.raises(EpochMismatch) as caught:
+        placement.acquire_at("acme", "task-b", first.epoch, 30)
+    assert caught.value.current == second.epoch
+    assert placement.get("acme") is None  # nothing taken
+
+
+def test_acquire_at_unknown_tenant_is_a_mismatch_at_zero(placement):
+    with pytest.raises(EpochMismatch) as caught:
+        placement.acquire_at("ghost", "task-b", 3, 30)
+    assert caught.value.current == 0
+
+
+def test_acquire_at_reads_the_item_when_the_failure_has_none(placement, monkeypatch):
+    """ReturnValuesOnConditionCheckFailure isn't honoured everywhere (e.g. DynamoDB Local)."""
+    first = placement.acquire("acme", "task-a", 30)
+    placement.release(first)
+    placement.release(placement.acquire("acme", "task-c", 30))
+    real = placement._ddb.update_item
+
+    def strip_item(**kwargs):
+        try:
+            return real(**kwargs)
+        except ClientError as exc:
+            exc.response.pop("Item", None)
+            raise
+
+    monkeypatch.setattr(placement._ddb, "update_item", strip_item)
+    with pytest.raises(EpochMismatch) as caught:
+        placement.acquire_at("acme", "task-b", first.epoch, 30)
+    assert caught.value.current == first.epoch + 1

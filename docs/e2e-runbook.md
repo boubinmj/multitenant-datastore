@@ -14,12 +14,12 @@ does not make the run fail.
 | SQL through the edge (`/v1/exec`, `/v1/query`) | Works | `dataPlane` in `edge/infra/cdk.json` matching the deployed ALB |
 | Suspend / resume | Works | Nothing: a status write, enforced by the edge and the worker guards |
 | Move: rebalance **dry run** | Works | Nothing: plans moves without making them |
-| Move: real rebalance | **Blocked** | Worker `adopt` with `check_only` (CL-06). `drain` (CL-10) is built |
-| Failover on task stop | **Blocked** | Worker `adopt` (CL-06) |
+| Move: real rebalance | **Ready, switched off** | `drain` (CL-10) and `adopt` with `check_only` (CL-06) are built. Deploy with `-c placementRebalanceEnabled=true` to turn it on |
+| Failover on task stop | **Ready, switched off** | `adopt` (CL-06) is built. Deploy with `-c placementFailoverEnabled=true` to turn it on |
 | Delete a placed tenant | **Blocked at `ReleaseOnWorkers`** | Worker `DELETE /tenants/{id}`; the tenant stays `DELETING` until then |
 | Delete a tenant that was never placed | Works | Nothing |
 | Lease takeover + recovery, **by hand** (kill the owner, re-assign with the `create_db` Lambda) | Works | Worker `POST /tenants/{id}` (exists): acquires the expired lease at epoch + 1 and restores from S3 |
-| Lease takeover + recovery, **automatic** (failover workflow) | **Blocked** | Worker `adopt`; then `-c placementFailoverEnabled=true` |
+| Lease takeover + recovery, **automatic** (failover workflow) | **Ready, switched off** | `-c placementFailoverEnabled=true` |
 
 Recipes for each scenario, by hand, are in [section 8](#8-scenario-recipes-by-hand); where to
 look when something is stuck is in [section 9](#9-debugging-guide).
@@ -167,14 +167,12 @@ endpoint ships.
 | Worker change | Unblocks | Contract |
 |---|---|---|
 | `DELETE /tenants/{id}` (stop Litestream, release the lease, remove the files; `409 TENANT_NOT_DELETING` unless the row says `DELETING`/`DELETED`) | Step 7; then deploy with `-c requireWorkerDelete=true` | [delete-workflow.md](interfaces/delete-workflow.md) |
-| `POST /tenants/{id}/adopt`, incl. `check_only`, epoch check in the acquire (`409 EPOCH_MISMATCH`), serve only after the first snapshot | Failover; then `-c placementFailoverEnabled=true` | [placement-controller.md](interfaces/placement-controller.md) |
+| ~~`POST /tenants/{id}/adopt`, incl. `check_only`, epoch check in the acquire (`409 EPOCH_MISMATCH`), serve only after the first snapshot~~ **done (CL-06)** | Failover; then `-c placementFailoverEnabled=true` | [placement-controller.md](interfaces/placement-controller.md) |
 | ~~`POST /tenants/{id}/drain`~~ **done (CL-10)** | Real rebalance moves (with `adopt`); then `-c placementRebalanceEnabled=true` | [placement-controller.md](interfaces/placement-controller.md) |
 | `POST /tenants/{id}` and `adopt` refuse `DELETING`/`DELETED` tenants; heartbeat stops renewing them | Closes a race between a late provision and a delete | [delete-workflow.md](interfaces/delete-workflow.md) |
 
-`drain` is merged (CL-10). A draft of `adopt` exists outside the repo
-(`cl-06-10/drain-adopt.diff`), written before CL-07 replication merged; it has no
-`check_only`, no epoch check in the acquire and no `DELETE`, so it needs those before either
-switch is turned on.
+`drain` (CL-10) and `adopt` (CL-06) are built; the old draft `cl-06-10/drain-adopt.diff` is
+superseded. `DELETE /tenants/{id}` is still open.
 
 ## 8. Scenario recipes, by hand
 
@@ -321,8 +319,8 @@ aws lambda invoke --function-name mtdb-dev-placement-plan-failover --cli-binary-
 | the tenant in `adoptions` with `from_epoch` and `to_addr` | Orphaned: this is the adopt the workflow would send |
 | `NoWorkerAvailable` | No running task yet (the replacement is still starting) |
 
-Don't start the failover **state machine** (or turn on its rule) before the workers have
-`adopt`: its adopts get `404` and every tenant ends `unplaced`. Nothing breaks, but nothing is
+Don't start the failover **state machine** (or turn on its rule) against workers deployed
+before CL-06: their adopts get `404` and every tenant ends `unplaced`. Nothing breaks, but nothing is
 recovered either. Same for the rebalance: only `{"dry_run": true}`.
 
 ## 9. Debugging guide
