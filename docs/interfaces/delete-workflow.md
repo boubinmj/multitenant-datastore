@@ -67,10 +67,10 @@ never reused, so the row stays as it is.
 Nothing is rolled back: every step only moves forward and is safe to run again, so the next
 `DELETE` from the client (`-r1`) picks up where the failed run stopped.
 
-## Worker endpoint: `DELETE /tenants/{id}` (cluster, not built yet)
+## Worker endpoint: `DELETE /tenants/{id}` (built)
 
-The workers have no endpoint to drop a tenant yet (only `POST /tenants/{id}` and
-`/execute`). `release_tenant` calls this one; it answers in the edge error format
+Built: `delete_tenant` in `worker-cluster/service/app/main.py`, with how-to-use notes in the
+worker cluster readme ("Delete"). `release_tenant` calls it; it answers in the edge error format
 (`{"error": {"code", ...}}`):
 
 1. Read the tenant's status from the tenants table. Anything but `DELETING` or `DELETED`:
@@ -84,24 +84,27 @@ The workers have no endpoint to drop a tenant yet (only `POST /tenants/{id}` and
 6. Answer `200 {"tenant_id", "released": bool, "removed": bool}`. Idempotent: a task with
    nothing for the tenant answers `200` with both `false`.
 
-Two more worker changes close the remaining gaps:
+As built, two more answers can come back, both `503` (from the owner: `WorkerUnavailable`,
+retried): `TENANT_RESTORING` while an `adopt` is restoring the tenant on that task, and
+`PLACEMENT_UNAVAILABLE` when the release couldn't be written. In that case the files are
+already removed and Litestream stopped, the lease is no longer renewed and lapses within 30 s,
+and the retry answers `200`. Also removed: Litestream's local `.{id}.db-litestream` directory.
 
-- `POST /tenants/{id}` (and `adopt`) should refuse a tenant that is `DELETING` or `DELETED`
-  (e.g. `403 TENANT_NOT_ACTIVE`). Today a provision run that was already inside `CreateDb` when
-  the `DELETE` arrived can create the lease and file after step 2 has run.
-- The heartbeat should stop renewing a lease whose tenant is `DELETED`.
+The two gaps listed with this contract are closed:
 
-**Until the endpoint ships, deleting a placed tenant cannot finish.** The live owner answers
-`405` (FastAPI: the path exists for `POST` only), and `release_tenant` raises
-`WorkerDeleteUnsupported`. The run fails at step 2, before any backup, key or status is touched,
-because the owner may still hold the lease and the file and keep Litestream running; deleting the
-`tenants/{id}/` prefix under a live replicator would just get it written again. The tenant stays
-`DELETING`: the edge and the worker guards already refuse it, so it is out of service, just not
-cleaned up.
+- `POST /tenants/{id}` and `adopt` refuse a tenant that is `DELETING` or `DELETED` with
+  `403 TENANT_NOT_ACTIVE`. Both check under the tenant lock that `DELETE` also takes, so a
+  provision run already inside `CreateDb` either finishes before the `DELETE` (which then drops
+  it) or sees `DELETING` and backs off. To `create_db` a `403` is a failed answer
+  (`WorkerUnavailable`), so that provision run fails, which is right for a deleted tenant.
+- The heartbeat needed no change: it renews only leases the task holds, `DELETE` drops the
+  lease, and the refusals above stop a new one being taken. A `DELETING` tenant keeps its lease
+  until `DELETE` reaches its owner, on purpose: the owner must be there to answer it.
 
-Once the endpoint is deployed, the client's next `DELETE` starts the next attempt (`-r1`, ...)
-and finishes. Each failed attempt uses one of the API's 5 attempts (after that `500
-WORKFLOW_FAILED`), so don't retry a delete in a loop before the worker change ships.
+**Tenants left in `DELETING` before the endpoint shipped** (their runs failed at step 2 with
+`WorkerDeleteUnsupported`): once the workers are deployed with it, the client's next `DELETE`
+starts the next attempt (`-r1`, ...) and finishes. Each failed attempt used one of the API's 5
+attempts (after that `500 WORKFLOW_FAILED`).
 
 A tenant with **no live owner** (never placed, or its lease already released or lapsed) is not
 blocked: nobody replicates it, so a `405` from the other tasks is only logged in `unsupported`.

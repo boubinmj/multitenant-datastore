@@ -16,7 +16,7 @@ does not make the run fail.
 | Move: rebalance **dry run** | Works | Nothing: plans moves without making them |
 | Move: real rebalance | **Ready, switched off** | `drain` (CL-10) and `adopt` with `check_only` (CL-06) are built. Deploy with `-c placementRebalanceEnabled=true` to turn it on |
 | Failover on task stop | **Ready, switched off** | `adopt` (CL-06) is built. Deploy with `-c placementFailoverEnabled=true` to turn it on |
-| Delete a placed tenant | **Blocked at `ReleaseOnWorkers`** | Worker `DELETE /tenants/{id}`; the tenant stays `DELETING` until then |
+| Delete a placed tenant | Works once the workers are deployed with `DELETE /tenants/{id}` | Nothing |
 | Delete a tenant that was never placed | Works | Nothing |
 | Lease takeover + recovery, **by hand** (kill the owner, re-assign with the `create_db` Lambda) | Works | Worker `POST /tenants/{id}` (exists): acquires the expired lease at epoch + 1 and restores from S3 |
 | Lease takeover + recovery, **automatic** (failover workflow) | **Ready, switched off** | `-c placementFailoverEnabled=true` |
@@ -120,7 +120,7 @@ repeated create while the tenant is `PROVISIONING`), each run asks for its own
 | 4 | Suspend | `POST .../suspend`, then queries until they get 403 | `PASS` within ~15 s |
 | 5 | Resume | `POST .../resume`, then queries until served; data still `[[1]]` | `PASS` within ~15 s |
 | 6 | Rebalance dry run | Starts `mtdb-dev-placement-rebalance` with `{"dry_run": true}` | `PASS`; prints the plan, nothing moves |
-| 7 | Delete | `DELETE`, then waits for `DELETED`, or for the delete run to fail | **`BLOCKED`**: the run stops at `ReleaseOnWorkers` with `WorkerDeleteUnsupported` (the worker answers `405`). Tenant stays `DELETING`; its backups, key and placement row are untouched; the edge already refuses it |
+| 7 | Delete | `DELETE`, then waits for `DELETED`, or for the delete run to fail | `PASS` with workers that have `DELETE /tenants/{id}`. With older workers: `BLOCKED`, the run stops at `ReleaseOnWorkers` with `WorkerDeleteUnsupported` (the worker answers `405`), and the tenant stays `DELETING` with its backups, key and placement row untouched |
 
 The script's exit code is 0 when nothing `FAIL`ed, so a run with only step 7 `BLOCKED` is a
 success for now.
@@ -158,21 +158,21 @@ curl -s -X DELETE "${API}v1/admin/tenants/acme-e2e"       -H "Authorization: Bea
 | SQL: HTML 502/504 | Router or ALB unhealthy, or a stale `dataPlane` in the edge | Step 2 of the deploy |
 
 Don't retry a blocked delete in a loop: each failed attempt uses one of the API's 5 attempts,
-after which `DELETE` answers `500 WORKFLOW_FAILED`. Leftover `e2e-*` tenants in `DELETING` are
-harmless (no traffic is served for them) and finish with one more `DELETE` once the worker
-endpoint ships.
+after which `DELETE` answers `500 WORKFLOW_FAILED`. Leftover `e2e-*` tenants in `DELETING` from
+before the worker endpoint shipped are harmless (no traffic is served for them) and finish with
+one more `DELETE` now that the workers have it.
 
 ## 7. Waiting on the worker cluster (Matt)
 
 | Worker change | Unblocks | Contract |
 |---|---|---|
-| `DELETE /tenants/{id}` (stop Litestream, release the lease, remove the files; `409 TENANT_NOT_DELETING` unless the row says `DELETING`/`DELETED`) | Step 7; then deploy with `-c requireWorkerDelete=true` | [delete-workflow.md](interfaces/delete-workflow.md) |
+| ~~`DELETE /tenants/{id}` (stop Litestream, release the lease, remove the files; `409 TENANT_NOT_DELETING` unless the row says `DELETING`/`DELETED`)~~ **done** | Step 7; then deploy with `-c requireWorkerDelete=true` | [delete-workflow.md](interfaces/delete-workflow.md) |
 | ~~`POST /tenants/{id}/adopt`, incl. `check_only`, epoch check in the acquire (`409 EPOCH_MISMATCH`), serve only after the first snapshot~~ **done (CL-06)** | Failover; then `-c placementFailoverEnabled=true` | [placement-controller.md](interfaces/placement-controller.md) |
 | ~~`POST /tenants/{id}/drain`~~ **done (CL-10)** | Real rebalance moves (with `adopt`); then `-c placementRebalanceEnabled=true` | [placement-controller.md](interfaces/placement-controller.md) |
-| `POST /tenants/{id}` and `adopt` refuse `DELETING`/`DELETED` tenants; heartbeat stops renewing them | Closes a race between a late provision and a delete | [delete-workflow.md](interfaces/delete-workflow.md) |
+| ~~`POST /tenants/{id}` and `adopt` refuse `DELETING`/`DELETED` tenants~~ **done**; the heartbeat needed no change (see delete-workflow.md) | Closes a race between a late provision and a delete | [delete-workflow.md](interfaces/delete-workflow.md) |
 
 `drain` (CL-10) and `adopt` (CL-06) are built; the old draft `cl-06-10/drain-adopt.diff` is
-superseded. `DELETE /tenants/{id}` is still open.
+superseded. `DELETE /tenants/{id}` is built too, so nothing in this table is open.
 
 ## 8. Scenario recipes, by hand
 
@@ -241,10 +241,11 @@ aws stepfunctions describe-execution --query '[status,error]' \
 tenant                                      # status DELETING, kms_key_arn still set
 ```
 
-Expected today: the run stops at `ReleaseOnWorkers`, the tenant stays `DELETING`, queries get
-403, and the S3 prefix and key are untouched. Once the worker endpoint ships: `admin DELETE /$T`
-once more, the run (`-r1`) ends `SUCCEEDED`, the tenant is `DELETED`, `tenants/$T/` is empty in
-the bucket, and the key is `PendingDeletion`. To see a delete **finish today**, delete a tenant
+With workers deployed before `DELETE /tenants/{id}` existed, the run stops at
+`ReleaseOnWorkers`, the tenant stays `DELETING`, queries get 403, and the S3 prefix and key are
+untouched. With the current workers, the run ends `SUCCEEDED`, the tenant is `DELETED`,
+`tenants/$T/` is empty in the bucket, and the key is `PendingDeletion`. A tenant stuck from
+before: `admin DELETE /$T` once more (the run is `-r1`). To see a delete **finish today**, delete a tenant
 that has no live owner: e.g. kill its owner as in 8.4 and wait 30 s for the lease to lapse
 first. The workers are then only asked as non-owners, and a `405` from them is just logged.
 
@@ -363,7 +364,7 @@ Every edge error has a `request_id`: search the authorizer's log and the API Gat
 | Tenant `PROVISIONING`, run `FAILED` | Error in the run (`WorkerUnavailable`, `NoOwnerAccepted`, `NoLiveLease`); rolled back, key scheduled for deletion | Fix the cause, then the same `POST` again (starts `-r1`); 5 attempts, then `500 WORKFLOW_FAILED` |
 | Tenant `ACTIVE`, queries `503 TENANT_UNAVAILABLE` | No live lease: the owner died (failover is off) or a move is under way | `placement`: `lease_until` in the past means orphaned; recover as in 8.4 |
 | Tenant `ACTIVE`, `owner_task` null in `GET` | No placement row or no owner | `placement`; recover as in 8.4 |
-| Tenant `DELETING`, run `FAILED` with `WorkerDeleteUnsupported` | Expected until the worker `DELETE` ships | Leave it; one more `DELETE` after the worker change |
+| Tenant `DELETING`, run `FAILED` with `WorkerDeleteUnsupported` | The owner runs a worker image from before `DELETE /tenants/{id}` | Deploy the worker cluster stack, then one more admin `DELETE` |
 | Tenant `DELETING`, run `FAILED` with `TenantNotDeleting` | A worker read another status: the row and the worker disagree | Look at the `tenant` row and the worker log |
 | Rebalance output `orphaned` / `epoch_changed` / `adopt_pending` with `reconcile_more: false` | Possibly no owner, logged at ERROR | `placement`; recover as in 8.4 |
 | `lease_until` not moving on a RUNNING task | The worker's heartbeat stopped (renew failed, DynamoDB unreachable) | Worker log: `renewing lease ... failed`, `lost lease` |
@@ -384,7 +385,7 @@ a failure shows up as a `FAILED` execution, not as a queued message.
 | Scenario | Today | After Matt's change |
 |---|---|---|
 | Create, SQL, suspend, resume | Works (8.1, 8.2) | |
-| Delete of a placed tenant | Stops at `ReleaseOnWorkers`, tenant stays `DELETING` (8.3) | `DELETE /tenants/{id}`: finishes; then `-c requireWorkerDelete=true` |
+| Delete of a placed tenant | Finishes (8.3), with current workers | then `-c requireWorkerDelete=true` |
 | Delete of a tenant without a live owner | Works (8.3) | |
 | Lease expiry after a task dies | Observable (8.4 step 2) | |
 | Lease takeover + restore from S3 | By hand with `create_db` (8.4) | `adopt`: the failover workflow does it on its own |

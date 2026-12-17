@@ -27,6 +27,10 @@ import boto3
 from botocore.exceptions import ClientError
 
 ACTIVE = "ACTIVE"
+DELETING = "DELETING"
+DELETED = "DELETED"
+# A tenant in one of these is going away: never take it on, and DELETE /tenants/{id} may drop it.
+BEING_DELETED = frozenset({DELETING, DELETED})
 
 
 @dataclass(frozen=True)
