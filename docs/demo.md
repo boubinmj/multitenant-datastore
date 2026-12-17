@@ -25,7 +25,7 @@ Get these done **at least 15 minutes before** the demo. Metrics take a few minut
 
 **Browser tabs, in demo order:**
 
-1. Optional: the admin console (`make console` → http://localhost:5173), signed in as an admin.
+1. Optional: the admin console (`make console` → http://localhost:5173), signed in as an admin. On stacks other than the shared dev ones, run `make console-config` first so the console signs in to the same deployment it calls (see the e2e runbook).
 2. The CloudWatch dashboard (stack output `DashboardUrl`).
 3. X-Ray → **Trace Map**.
 4. S3 → the tenant bucket (`TenantBucketName`) → `tenants/acme/`.

@@ -48,6 +48,7 @@ def servers():
     upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
     serve = _load_serve()
     serve.API = _start(upstream) + "/dev/"
+    serve.CONFIG = {**serve.CONFIG, "cognitoDomain": "https://auth.example.test", "clientId": "console-abc"}
     serve.Handler.log_message = lambda *a: None
     console = http.server.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
     yield _start(console), seen
@@ -75,3 +76,80 @@ def test_callback_serves_the_page(servers):
     base, _ = servers
     html = urllib.request.urlopen(base + "/callback?code=x&state=y").read().decode()
     assert "<title>MTDS Admin Console</title>" in html
+
+
+def test_config_js_uses_the_same_deployment(servers):
+    base, _ = servers
+    js = urllib.request.urlopen(base + "/config.js").read().decode()
+    cfg = json.loads(js.split("=", 1)[1].rstrip().rstrip(";"))
+    port = base.rsplit(":", 1)[1]
+    assert cfg == {
+        "cognitoDomain": "https://auth.example.test",
+        "clientId": "console-abc",
+        "redirectUri": f"http://localhost:{port}/callback",
+        "apiBase": "/api/",
+    }
+
+
+# ---- deployment settings: API URL, Cognito domain and client id travel together ----
+
+STACK = {"apiUrl": "https://abc.execute-api.us-east-2.amazonaws.com/dev",
+         "cognitoDomain": "https://mtds-auth-1.auth.us-east-2.amazoncognito.com/", "clientId": "c1"}
+ENV = {"MTDS_API_URL": STACK["apiUrl"], "MTDS_COGNITO_DOMAIN": STACK["cognitoDomain"],
+       "MTDS_CONSOLE_CLIENT_ID": "c1"}
+
+
+def _without_source(cfg):
+    return {k: v for k, v in cfg.items() if k != "source"}
+
+
+def test_config_defaults_to_shared_deployment(tmp_path):
+    serve = _load_serve()
+    cfg = serve.load_config(env={}, path=tmp_path / "missing.json")
+    assert _without_source(cfg) == serve.DEFAULTS
+
+
+def test_config_from_local_file(tmp_path):
+    serve = _load_serve()
+    path = tmp_path / "config.local.json"
+    path.write_text(json.dumps(STACK))
+    cfg = serve.load_config(env={}, path=path)
+    assert _without_source(cfg) == {"apiUrl": STACK["apiUrl"] + "/",
+                                    "cognitoDomain": STACK["cognitoDomain"].rstrip("/"), "clientId": "c1"}
+
+
+def test_env_overrides_file_as_a_whole(tmp_path):
+    serve = _load_serve()
+    path = tmp_path / "config.local.json"
+    path.write_text(json.dumps({"apiUrl": "https://other/", "cognitoDomain": "https://other-auth", "clientId": "x"}))
+    cfg = serve.load_config(env=ENV, path=path)
+    assert cfg["apiUrl"] == STACK["apiUrl"] + "/"
+    assert cfg["clientId"] == "c1"
+
+
+@pytest.mark.parametrize("drop", ["MTDS_COGNITO_DOMAIN", "MTDS_CONSOLE_CLIENT_ID"])
+def test_api_url_alone_is_refused(tmp_path, drop):
+    # Pointing the proxy at another stack while the browser signs in to the default pool
+    # is the mismatch this guards against.
+    serve = _load_serve()
+    env = {k: v for k, v in ENV.items() if k != drop}
+    with pytest.raises(serve.ConfigError, match=f"missing {drop}.*set all three"):
+        serve.load_config(env=env, path=tmp_path / "missing.json")
+
+
+def test_partial_local_file_is_refused(tmp_path):
+    serve = _load_serve()
+    path = tmp_path / "config.local.json"
+    path.write_text(json.dumps({"apiUrl": STACK["apiUrl"]}))
+    with pytest.raises(serve.ConfigError, match="cognitoDomain, clientId"):
+        serve.load_config(env={}, path=path)
+
+
+def test_config_from_stack_outputs():
+    serve = _load_serve()
+    outputs = [{"OutputKey": "ApiUrl", "OutputValue": "https://a/dev/"},
+               {"OutputKey": "HostedUiBaseUrl", "OutputValue": "https://auth"},
+               {"OutputKey": "ConsoleClientId", "OutputValue": "cc"},
+               {"OutputKey": "SdkClientId", "OutputValue": "sdk"}]
+    assert serve.config_from_stack_outputs(outputs) == {"apiUrl": "https://a/dev/",
+                                                        "cognitoDomain": "https://auth", "clientId": "cc"}

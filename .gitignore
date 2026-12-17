@@ -12,3 +12,5 @@ worker-cluster/infra/cdk.context.json
 edge/infra/lambdas/authorizer/_vendor/
 edge/infra/cdk.out/
 .DS_Store
+# Per-deployment console settings (python console/serve.py --write-config)
+console/config.local.json
