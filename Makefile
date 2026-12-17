@@ -72,8 +72,11 @@ edge-isolation: ; cd $(EDGE_INFRA_DIR) && EDGE_LIVE=1 python -m pytest tests_liv
 .PHONY: sdk-test
 sdk-test: ; cd sdk && python -m pytest tests -q
 
-.PHONY: console console-test
+.PHONY: console console-config console-test
 console: ; python console/serve.py
+# Writes the untracked console/config.local.json (API URL, Cognito domain, console client id)
+# from one stack's outputs, so login and API calls target the same deployment.
+console-config: ; python console/serve.py --write-config --stack $(or $(STACK),EdgeStack)
 console-test: ; python -m pytest console/tests -q
 
 # ---------------------------------------------------------------------------
