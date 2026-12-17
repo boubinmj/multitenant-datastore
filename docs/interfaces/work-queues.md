@@ -104,9 +104,10 @@ JSON bodies. Every message is about exactly one tenant. Unknown fields are ignor
    holds the tenant's lease (`holds()`, [placement-table.md](placement-table.md)) may touch its
    file. A task that does not hold the tenant must not simply let the message go back: every
    bounce counts toward the 5 receives, and with several tasks a healthy message could reach the
-   DLQ. Open question for CL-11/CL-12: forward the job to the owner (`owner_addr`) and delete
-   on its `2xx` (one hop, like the router), or raise `maxReceiveCount` to cover the bounces.
-   Forwarding is the recommended answer: it keeps the DLQ meaning "this job really failed".
+   DLQ. **Answer (CL-11): forward.** The receiving task forwards the job to the owner's
+   `POST /tenants/{id}/migrate` (`owner_addr`) and deletes the message on `200`, so the DLQ
+   keeps meaning "this job really failed". With no live owner (a move or failover in
+   progress) the message is left and retried. CL-12 should do the same.
 5. **Fail the callback on a permanent error.** For a migration that can never succeed (bad
    SQL), call `SendTaskFailure` and delete the message, so CP-11 sees the failure at once
    instead of waiting for the DLQ. CP-11 must still set a `TimeoutSeconds` on the wait, since
@@ -117,6 +118,17 @@ JSON bodies. Every message is about exactly one tenant. Unknown fields are ignor
    message without applying anything. This also covers a message somebody redrove from the
    DLQ by mistake.
 
+### What CL-11 does with a migration message
+
+Built: `worker-cluster/service/app/migrations.py`; details in the worker cluster readme
+("Migrations"). The tenant's version is its SQLite file's `PRAGMA user_version`, set in the
+same transaction as `up.sql`; the worker then copies it to `tenants.schema_ver` (forward only)
+and answers the token. The success output is `{"tenant_id", "schema_ver"}`. `SendTaskFailure`
+uses error `MigrationFailed` with the reason as `cause`, for: SQL errors, a version gap (the
+tenant is below `version - 1`), a missing `up.sql`, a timeout (120 s), the size limit, a
+`DELETING`/`DELETED` tenant, or an invalid message. A tenant already at `version` or past it
+gets `SendTaskSuccess` with its current `schema_ver`.
+
 ## Grants
 
 This construct makes no grants. Each user adds its own:
@@ -124,7 +136,7 @@ This construct makes no grants. Each user adds its own:
 - CP-11: `work_queues.migrations.queue.grant_send_messages(state_machine)`
 - CP-12: `targets.SqsQueue(work_queues.maintenance.queue)` on the schedule rule (adds the
   EventBridge queue policy)
-- CL-11 / CL-12 (worker cluster stack): `sqs:ReceiveMessage`, `sqs:DeleteMessage`,
+- CL-11 / CL-12 (worker cluster stack; CL-11's are in place): `sqs:ReceiveMessage`, `sqs:DeleteMessage`,
   `sqs:ChangeMessageVisibility`, `sqs:GetQueueAttributes` on the queue ARN, plus
   `states:SendTaskSuccess`, `states:SendTaskFailure` and `states:SendTaskHeartbeat` for
   CL-11

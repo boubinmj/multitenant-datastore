@@ -33,10 +33,19 @@ Giving tenants up on purpose (CL-10): a move (POST /tenants/{id}/drain) or SIGTE
 A drain whose flush fails keeps the tenant and serves it again. A shutdown releases anyway,
 because the task's disk goes with it.
 
+Migrations (CL-11, migrations.py): every task long-polls mtdb-dev-migrations-q. A job for a
+tenant this task holds runs here; any other job is forwarded to the owner's
+POST /tenants/{id}/migrate, and the message is deleted only once the job is done for good.
+up.sql runs under the tenant lock, so statements wait for it, and a drain or shutdown that
+starts meanwhile rolls it back (it's retried on the next owner) rather than letting it commit
+after the final sync.
+
 Errors use the edge format {"error": {code, message, request_id}} (errors.py), because the
 router passes them through to clients unchanged. The router retries WRONG_OWNER itself.
 """
 
+import http.client
+import json
 import logging
 import os
 import re
@@ -54,6 +63,20 @@ from pydantic import BaseModel
 
 from app import metrics, tracing
 from app.errors import api_error, install_error_handlers
+from app.migrations import (
+    ABANDONED,
+    APPLIED,
+    FAILED,
+    BadJob,
+    Callbacks,
+    MigrationConsumer,
+    MigrationInterrupted,
+    MigrationJob,
+    MigrationRejected,
+    MigrationSource,
+    Transient,
+    apply_migration,
+)
 from app.placement import (
     Lease,
     LeaseConflict,
@@ -89,6 +112,10 @@ STATEMENT_TIMEOUT_SECONDS = float(os.environ.get("STATEMENT_TIMEOUT_SECONDS", "5
 MAX_ROWS = int(os.environ.get("MAX_ROWS", "1000"))
 MAX_DB_BYTES = int(os.environ.get("MAX_DB_BYTES", str(100 * 1024 * 1024)))
 MAX_SQL_LENGTH = 100_000
+# CL-11. A migration is capped well inside the queue's 5-minute visibility timeout, together
+# with the forward hop, so a job never needs its visibility extended.
+MIGRATION_TIMEOUT_SECONDS = float(os.environ.get("MIGRATION_TIMEOUT_SECONDS", "120"))
+MIGRATION_FORWARD_TIMEOUT_SECONDS = 200
 # Check the timeout every N SQLite VM instructions.
 PROGRESS_STEPS = 1000
 
@@ -108,6 +135,11 @@ _last_write: dict[str, float] = {}
 # Litestream replication of owned tenants to S3. None when no bucket is configured
 # (local docker compose, tests).
 _replicator: Replicator | None = None
+
+# CL-11: where up.sql comes from, and the Step Functions callbacks. None when no bucket is
+# configured (local docker compose): /migrate then answers 503.
+_migration_source: MigrationSource | None = None
+_callbacks: Callbacks | None = None
 
 # Tenants being drained right now (under _leases_guard). Their statements are refused, and
 # the heartbeat renews their leases but leaves their replication to the drain.
@@ -269,16 +301,90 @@ async def lifespan(_app: FastAPI):
         target=_heartbeat, args=(placement, stop), name="lease-heartbeat", daemon=True
     )
     thread.start()
+
     def stop_heartbeat() -> None:
         stop.set()
         thread.join(timeout=5)
 
+    consumer_stop = threading.Event()
+    start_migrations(replication_config, placement, catalog, consumer_stop)
+
     try:
         yield
     finally:
+        # Take no new jobs. One already running is rolled back by the shutdown below.
+        consumer_stop.set()
         # uvicorn has stopped listening and finished (or, past --timeout-graceful-shutdown,
         # abandoned) in-flight requests by now.
         shutdown(placement, stop_heartbeat)
+
+
+_SQS_URL_REGION = re.compile(r"https://sqs\.([a-z0-9-]+)\.amazonaws\.com(\.cn)?/")
+
+
+def migrations_region(queue_url: str | None, fallback: str | None) -> str | None:
+    """Region for the SQS and Step Functions clients. The queue URL names it
+    (https://sqs.{region}.amazonaws.com/...), and CP-11 runs in the queue's region. Without a
+    URL: AWS_REGION, AWS_DEFAULT_REGION, then `fallback` (the bucket's region). Explicit,
+    because the CDK doesn't set AWS_REGION for the worker container."""
+    match = _SQS_URL_REGION.match(queue_url or "")
+    if match:
+        return match.group(1)
+    return os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or fallback
+
+
+def start_migrations(
+    replication_config: ReplicationConfig | None,
+    placement: PlacementClient,
+    catalog: TenantCatalog,
+    stop: threading.Event,
+    *,
+    client_factory=None,
+) -> threading.Thread | None:
+    """CL-11 setup: the up.sql source, the Step Functions callbacks and, if MIGRATIONS_QUEUE_URL
+    is set, the queue consumer thread (returned). Migrations need the bucket.
+
+    Never raises: anything going wrong here (no region, a bad URL) is logged at ERROR and
+    leaves migrations off, so a migrations problem can't stop the worker from serving.
+    """
+    global _migration_source, _callbacks
+    if replication_config is None:
+        log.warning("TENANT_BUCKET_NAME not set: migrations are off")
+        return None
+    queue_url = os.environ.get("MIGRATIONS_QUEUE_URL") or None
+    try:
+        if client_factory is None:
+            import boto3
+
+            client_factory = boto3.client
+        region = migrations_region(queue_url, replication_config.region)
+        if region is None:
+            raise RuntimeError("no region: set MIGRATIONS_QUEUE_URL, AWS_REGION or the bucket's")
+        source = MigrationSource(
+            client_factory("s3", region_name=replication_config.region or region),
+            replication_config.bucket,
+        )
+        callbacks = Callbacks(client_factory("stepfunctions", region_name=region))
+        consumer = None
+        if queue_url:
+            consumer = MigrationConsumer(
+                client_factory("sqs", region_name=region),
+                queue_url,
+                lambda job: dispatch_migration(job, placement, catalog),
+                callbacks,
+            )
+    except Exception:
+        log.exception("setting up migrations failed: migrations are OFF on this task")
+        return None
+
+    _migration_source, _callbacks = source, callbacks
+    if consumer is None:
+        log.warning("MIGRATIONS_QUEUE_URL not set: not consuming migrations")
+        return None
+    thread = threading.Thread(target=consumer.run, args=(stop,), name="migrations", daemon=True)
+    thread.start()
+    log.info("consuming migrations from %s (%s)", queue_url, region)
+    return thread
 
 
 def _flush(leases: list[Lease]) -> dict[str, bool]:
@@ -622,6 +728,177 @@ def drain_tenant(
             except Exception:
                 log.exception("restarting replication for %s failed; heartbeat retries", tenant_id)
     return {"tenant_id": tenant_id, "epoch": body.epoch, "released": True}
+
+
+# ---- migrations (CL-11) ---------------------------------------------------------------
+
+
+def _migration_result(job: MigrationJob, outcome: str, schema_ver: int | None = None) -> dict:
+    return {
+        "tenant_id": job.tenant_id,
+        "version": job.version,
+        "outcome": outcome,
+        "schema_ver": schema_ver,
+    }
+
+
+def _fail_migration(job: MigrationJob, cause: str) -> dict:
+    """A permanent failure: tell CP-11 now (CP-10 rule 5) and report the job done."""
+    log.error("migration v%s of %s failed: %s", job.version, job.tenant_id, cause)
+    if job.task_token:
+        if _callbacks is None:
+            raise Transient("no Step Functions client to report the failure with")
+        if not _callbacks.fail(job.task_token, cause):
+            log.warning("CP-11 had stopped waiting for v%s of %s", job.version, job.tenant_id)
+    return _migration_result(job, FAILED)
+
+
+def run_migration(job: MigrationJob, placement: PlacementClient, catalog: TenantCatalog) -> dict:
+    """Run one migration job on this task, which must own the tenant.
+
+    Returns {"tenant_id", "version", "outcome", "schema_ver"} when the job is done for good,
+    so its message can be deleted: outcome `applied`, `already_applied`, `failed` (permanent,
+    reported to CP-11) or `abandoned` (CP-11 had stopped waiting: nothing was applied).
+    Raises an HTTPException when it should be retried: 409 WRONG_OWNER (not the owner, or the
+    tenant is being handed off) or 503.
+    """
+    tenant_id = job.tenant_id
+    path = _db_path(tenant_id)
+    if _migration_source is None:
+        raise _error(503, "MIGRATIONS_UNAVAILABLE", "this task has no migrations bucket")
+
+    lease = _held_lease(tenant_id)
+    if lease is None or not _locally_valid(lease, placement) or not _accepting(tenant_id):
+        raise _wrong_owner()
+    try:
+        holds = placement.holds(lease)
+        status = catalog.get_status(tenant_id)
+    except Exception:
+        log.exception("placement/tenants lookup failed for %s", tenant_id)
+        raise _error(503, "PLACEMENT_UNAVAILABLE", "cannot verify tenant ownership") from None
+    if not holds:
+        _drop_lease(lease)
+        raise _wrong_owner()
+
+    try:
+        # CP-10 rule 6: is anyone still waiting for this job? If not, apply nothing.
+        if job.task_token:
+            if _callbacks is None:
+                raise Transient("no Step Functions client to check the task token with")
+            if not _callbacks.alive(job.task_token):
+                log.warning(
+                    "dropping migration v%s of %s: CP-11 stopped waiting", job.version, tenant_id
+                )
+                return _migration_result(job, ABANDONED)
+
+        if status in (None, "DELETING", "DELETED"):
+            return _fail_migration(job, f"tenant is {status or 'not in the tenants table'}")
+        if status not in (ACTIVE, "SUSPENDED"):
+            raise Transient(f"tenant is {status}")  # PROVISIONING: not ready yet
+
+        sql = _migration_source.fetch(job.sql_key)
+        with _lock_for(tenant_id):
+            if not _still_held(tenant_id, lease, placement):
+                raise _wrong_owner()
+            if not path.exists():
+                raise Transient("this task owns the tenant but has no file for it")
+            applied = apply_migration(
+                path,
+                job.version,
+                sql,
+                timeout_seconds=MIGRATION_TIMEOUT_SECONDS,
+                max_db_bytes=MAX_DB_BYTES,
+                should_stop=lambda: not _accepting(tenant_id),
+            )
+            if applied.outcome == APPLIED:
+                _last_write[tenant_id] = time.time()
+        log.info("migration v%s of %s: %s", job.version, tenant_id, applied.outcome)
+
+        # After the commit. If this fails the message comes back, finds the file already at
+        # the version, and repeats only this and the callback.
+        try:
+            catalog.record_schema_ver(tenant_id, applied.schema_ver)
+        except Exception as exc:
+            raise Transient(f"recording schema_ver failed: {exc}") from exc
+        if job.task_token and not _callbacks.succeed(job.task_token, tenant_id, applied.schema_ver):
+            log.error(
+                "migration v%s of %s is applied, but CP-11 had stopped waiting for it",
+                job.version, tenant_id,
+            )
+        return _migration_result(job, applied.outcome, applied.schema_ver)
+    except MigrationRejected as exc:
+        return _fail_migration(job, str(exc))
+    except MigrationInterrupted:
+        raise _wrong_owner() from None
+    except Transient as exc:
+        log.warning("migration v%s of %s will be retried: %s", job.version, tenant_id, exc)
+        raise _error(503, "MIGRATION_RETRY", str(exc)) from None
+
+
+def _forward_migration(addr: str, job: MigrationJob) -> dict:
+    """POST the job to the owner's /migrate. Returns its result on 200, else raises."""
+    host, _, port = addr.rpartition(":")
+    conn = http.client.HTTPConnection(host, int(port), timeout=MIGRATION_FORWARD_TIMEOUT_SECONDS)
+    try:
+        conn.request(
+            "POST",
+            f"/tenants/{job.tenant_id}/migrate",
+            body=json.dumps(job.to_dict()),
+            headers={"content-type": "application/json"},
+        )
+        resp = conn.getresponse()
+        body = resp.read()
+    except (OSError, http.client.HTTPException) as exc:
+        raise Transient(f"forwarding to {addr} failed: {exc}") from exc
+    finally:
+        conn.close()
+    if resp.status != 200:
+        raise Transient(f"owner {addr} answered {resp.status}: {body[:300]!r}")
+    return json.loads(body)
+
+
+def dispatch_migration(
+    job: MigrationJob,
+    placement: PlacementClient,
+    catalog: TenantCatalog,
+    forward=_forward_migration,
+) -> dict:
+    """The consumer's handler: run the job here if this task owns the tenant, else forward it
+    to the owner (CP-10 rule 4), so a message is never bounced back to the queue just because
+    another task received it. Raises when the message should be left for a retry."""
+    lease = _held_lease(job.tenant_id)
+    if lease is not None and _locally_valid(lease, placement):
+        return run_migration(job, placement, catalog)
+    owner = placement.get(job.tenant_id)
+    if owner is None or owner.lease_until_ms < placement.now_ms() or not owner.owner_addr:
+        raise Transient(f"{job.tenant_id} has no live owner (moving, or orphaned)")
+    if owner.owner_task == TASK_ID:
+        raise Transient(f"placement says this task owns {job.tenant_id}, but it holds no lease")
+    return forward(owner.owner_addr, job)
+
+
+class MigrateRequest(BaseModel):
+    version: int
+    sql_key: str
+    task_token: str | None = None
+
+
+@app.post("/tenants/{tenant_id}/migrate")
+def migrate_tenant(
+    tenant_id: str,
+    body: MigrateRequest,
+    placement: PlacementClient = Depends(get_placement_client),
+    catalog: TenantCatalog = Depends(get_tenant_catalog),
+) -> dict:
+    """Run a migration job (CL-11) on the owner. Called by another task's queue consumer that
+    received the job; not reachable through the router. 200 means done for good (see
+    run_migration), anything else means retry."""
+    _db_path(tenant_id)
+    try:
+        job = MigrationJob.parse({**body.model_dump(), "tenant_id": tenant_id})
+    except BadJob as exc:
+        raise _error(400, "INVALID_MIGRATION", str(exc)) from None
+    return run_migration(job, placement, catalog)
 
 
 @app.post("/tenants/{tenant_id}/execute")

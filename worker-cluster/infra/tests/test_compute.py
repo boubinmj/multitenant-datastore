@@ -124,3 +124,54 @@ def test_container_gets_bucket_and_time_for_final_sync(template):
             )
         },
     )
+
+
+# ---- CL-11: migrations ---------------------------------------------------------------------
+
+
+def _statement(template, sid):
+    for policy in template.find_resources("AWS::IAM::Policy").values():
+        for statement in policy["Properties"]["PolicyDocument"]["Statement"]:
+            if statement.get("Sid") == sid:
+                return statement
+    raise AssertionError(f"no statement {sid}")
+
+
+def test_worker_consumes_the_migrations_queue(template):
+    statement = _statement(template, "MigrationsQueue")
+    assert sorted(statement["Action"]) == [
+        "sqs:ChangeMessageVisibility",
+        "sqs:DeleteMessage",
+        "sqs:GetQueueAttributes",
+        "sqs:ReceiveMessage",
+    ]
+    assert "mtdb-dev-migrations-q" in repr(statement["Resource"])
+
+
+def test_worker_answers_task_tokens(template):
+    statement = _statement(template, "MigrationCallbacks")
+    assert sorted(statement["Action"]) == [
+        "states:SendTaskFailure",
+        "states:SendTaskHeartbeat",
+        "states:SendTaskSuccess",
+    ]
+
+
+def test_worker_may_only_write_schema_ver_on_tenants(template):
+    statement = _statement(template, "TenantSchemaVersion")
+    assert statement["Action"] == "dynamodb:UpdateItem"
+    assert statement["Condition"]["ForAllValues:StringEquals"]["dynamodb:Attributes"] == [
+        "tenant_id", "schema_ver", "updated_at",
+    ]
+
+
+def test_worker_gets_the_queue_url(template):
+    containers = [
+        c
+        for td in template.find_resources("AWS::ECS::TaskDefinition").values()
+        for c in td["Properties"]["ContainerDefinitions"]
+        if c["Name"] == "Worker"
+    ]
+    [worker] = containers
+    env = {e["Name"]: e["Value"] for e in worker["Environment"]}
+    assert "mtdb-dev-migrations-q" in repr(env["MIGRATIONS_QUEUE_URL"])
