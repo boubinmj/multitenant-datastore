@@ -148,10 +148,23 @@ def test_outputs(template: Template) -> None:
             assert any(k.startswith(prefix + name) for k in outputs), prefix + name
 
 
-def test_no_grants_yet(template: Template) -> None:
-    # CP-11/CP-12 (producers) and CL-11/CL-12 (consumers) add their own; nothing here does.
+def test_only_the_migration_workflow_can_send(template: Template) -> None:
+    # Producers and consumers add their own grants. In this stack only CP-11 does: SendMessage
+    # on migrations-q, from the migration state machine's role. CP-12 is not built yet.
+    machines = template.find_resources(
+        "AWS::StepFunctions::StateMachine",
+        {"Properties": {"StateMachineName": "mtdb-dev-migrate-tenants"}},
+    )
+    (machine,) = machines.values()
+    role = machine["Properties"]["RoleArn"]["Fn::GetAtt"][0]
     for policy in template.find_resources("AWS::IAM::Policy").values():
-        assert "sqs:" not in json.dumps(policy["Properties"]["PolicyDocument"])
+        statements = policy["Properties"]["PolicyDocument"]["Statement"]
+        sqs = [s for s in statements if "sqs:" in json.dumps(s["Action"])]
+        if not sqs:
+            continue
+        assert policy["Properties"]["Roles"] == [{"Ref": role}]
+        assert [s["Action"] for s in sqs] == ["sqs:SendMessage"]
+        assert "Maintenance" not in json.dumps(sqs)
     template.has_resource_properties(
         "AWS::SQS::QueuePolicy",
         {"PolicyDocument": {"Statement": [Match.object_like({"Effect": "Deny"})]}},

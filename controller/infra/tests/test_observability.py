@@ -98,7 +98,7 @@ def test_every_lambda_has_active_xray_tracing(stack_json):
 
 def test_every_state_machine_has_tracing(stack_json):
     machines = _resources(stack_json, "AWS::StepFunctions::StateMachine")
-    assert len(machines) == 4
+    assert len(machines) == 5
     for logical_id, sm in machines.items():
         assert sm["Properties"]["TracingConfiguration"] == {"Enabled": True}, logical_id
 
@@ -158,6 +158,7 @@ def test_every_workflow_has_a_failed_or_timed_out_alarm(stack_json):
     names = _state_machine_names(stack_json)
     assert names == [
         "mtdb-dev-delete-tenant",
+        "mtdb-dev-migrate-tenants",
         "mtdb-dev-placement-failover",
         "mtdb-dev-placement-rebalance",
         "mtdb-dev-provision-tenant",

@@ -212,5 +212,7 @@ aws sqs delete-message --region us-east-2 --queue-url "$DLQ_URL" \
 (A receipt handle only works while the message is hidden: if 60 s have passed, receive it
 again.) The alarm clears once the DLQ is empty.
 
-CP-11 is not built yet. Its issue must provide a way to retry one tenant (or one wave) at a
-given `version`, so that this runbook has something to call.
+To retry through CP-11, start `mtdb-dev-migrate-tenants` again with the same `version`. Use
+`tenants` to limit it to the tenants you are fixing, for example
+`make controller-migrate VERSION=3 TENANTS=acme`. See
+[migration-workflow.md](migration-workflow.md).
