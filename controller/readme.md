@@ -31,7 +31,15 @@ CDK app in `controller/infra` (stack `ControlPlaneStack`, us-east-2).
   `/mtdb/dev/control-plane/`. Message format, consumer rules and the DLQ runbook (migration jobs are retried
   through CP-11, never bulk redriven) in
   [docs/interfaces/work-queues.md](../docs/interfaces/work-queues.md).
-  Code in `infra/control_plane/work_queues.py`. No producer or consumer is wired yet.
+  Code in `infra/control_plane/work_queues.py`. The migrations queue's producer is CP-11 and
+  its consumer is CL-11. The maintenance queue has neither yet (CP-12, CL-12).
+- CP-11 canary migration workflow (`mtdb-dev-migrate-tenants`). It uploads `up.sql` to
+  `migrations/v{n}/` and sends one message per tenant at n-1 to the migrations queue, canary
+  tenants first and then waves. It halts when a wave has too many failures and confirms
+  `schema_ver` per tenant. Start it with `make controller-migrate VERSION=n SQL=path`. Input,
+  output and what to do after a halt are in
+  [docs/interfaces/migration-workflow.md](../docs/interfaces/migration-workflow.md).
+  Code in `infra/control_plane/migration_workflow.py` and `infra/lambdas/migrate/`.
 - CP-13 observability: X-Ray on every Lambda and state machine; alarms on failed or timed-out
   workflow runs, Lambda errors and throttles, failover runs, DLQ depth, tenants with no live
   owner for 5 minutes (`mtdb-dev-placement-owner-check`, every minute) and replication lag
@@ -51,4 +59,5 @@ make controller-test     # synth assertions, no AWS needed
 make controller-diff     # what a deploy would change
 make controller-deploy   # CDK_ARGS="-c ..." for the switches above
 make controller-e2e      # needs MTDS_ADMIN_USERNAME / MTDS_ADMIN_PASSWORD
+make controller-migrate VERSION=1 SQL=up.sql   # CP-11 rollout, canary first
 ```

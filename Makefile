@@ -88,12 +88,20 @@ console-test: ; python -m pytest console/tests -q
 CONTROLLER_INFRA_DIR := controller/infra
 CONTROLLER_CDK := cd $(CONTROLLER_INFRA_DIR) && cdk
 
-.PHONY: controller-test controller-synth controller-diff controller-deploy controller-e2e
+.PHONY: controller-test controller-synth controller-diff controller-deploy controller-e2e \
+	controller-migrate
 
 controller-test: ; cd $(CONTROLLER_INFRA_DIR) && python -m pytest -q && cd ../scripts && python -m pytest -q
 controller-synth: ; $(CONTROLLER_CDK) synth $(CDK_ARGS)
 controller-diff: ; $(CONTROLLER_CDK) diff $(CDK_ARGS)
 controller-deploy: ; $(CONTROLLER_CDK) deploy $(CDK_ARGS)
+# CP-11: roll out a schema migration, canary first, then waves (docs/interfaces/migration-workflow.md).
+#   make controller-migrate VERSION=1 SQL=path/to/up.sql [TENANTS=a,b] [WAVE=10] [THRESHOLD=0]
+#   make controller-migrate VERSION=1 TENANTS=acme      # retry one tenant, reusing the uploaded SQL
+controller-migrate: ; python controller/scripts/migrate.py --version $(VERSION) --wait \
+	$(if $(SQL),--sql-file $(SQL)) $(if $(TENANTS),--tenants $(TENANTS)) \
+	$(if $(CANARY),--canary $(CANARY)) $(if $(WAVE),--wave-size $(WAVE)) \
+	$(if $(THRESHOLD),--threshold $(THRESHOLD))
 
 # End-to-end happy path against the deployed stacks (docs/e2e-runbook.md). Needs
 # MTDS_ADMIN_USERNAME / MTDS_ADMIN_PASSWORD. E.g. make controller-e2e ARGS="--rebalance-dry-run"
