@@ -12,8 +12,8 @@
 
 Producers: the canary migration state machine (CP-11) sends to migrations-q; maintenance
 scheduling (CP-12) sends to maintenance-q. Consumers: the query tasks in the worker cluster
-(CL-11, CL-12). Neither side exists yet; this construct only owns the queues, so each of those
-issues adds its own grant (`grant_send_messages` / `grant_consume_messages`).
+(CL-11, CL-12). CP-11 (migration_workflow.py) and CL-11 are built; CP-12 and CL-12 are not. This
+construct only owns the queues, so each of those issues adds its own grant (`grant_send_messages` / `grant_consume_messages`).
 
 A message a worker fails to process becomes visible again after the visibility timeout. After
 `MAX_RECEIVE_COUNT` receives SQS moves it to the DLQ, where it stays for 14 days (the SQS
